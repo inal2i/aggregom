@@ -283,42 +283,10 @@ function assistantOfferHtml(o) {
     </article>`;
 }
 
-function formatToolPayload(value) {
-  if (value === undefined) return "";
-  if (typeof value === "string") {
-    const text = value.trim();
-    if (!text) return "";
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed === "object") return JSON.stringify(parsed, null, 2);
-    } catch {}
-    return value;
-  }
-  try {
-    return JSON.stringify(value, null, 2);
-  } catch {
-    return String(value);
-  }
-}
-
 function assistantToolIoHtml(tool) {
-  const argsText = formatToolPayload(tool.args);
-  const hasResult = Object.hasOwn(tool, "result");
-  const resultText = hasResult ? formatToolPayload(tool.result) : "";
-  const argsBlock = argsText
-    ? `<div class="assistant-tool-io"><div class="assistant-tool-io-title">Входные параметры</div><pre class="assistant-tool-code">${esc(
-        argsText
-      )}</pre></div>`
-    : "";
-  let resultBlock = "";
-  if (hasResult) {
-    resultBlock = `<div class="assistant-tool-io"><div class="assistant-tool-io-title">Ответ MCP</div><pre class="assistant-tool-code">${esc(
-      resultText || "—"
-    )}</pre></div>`;
-  } else if (tool.state === "running") {
-    resultBlock = `<div class="assistant-tool-io"><div class="assistant-tool-io-title">Ответ MCP</div><div class="assistant-tool-pending">Ожидается…</div></div>`;
-  }
-  return argsBlock + resultBlock;
+  const goalText = String(tool.goal || "").trim();
+  if (!goalText) return "";
+  return `<div class="assistant-tool-io"><div class="assistant-tool-io-title">Цель</div><div class="assistant-tool-goal">${esc(goalText)}</div></div>`;
 }
 
 function assistantToolsHtml(message, keyBase) {
@@ -473,7 +441,7 @@ function parseAssistantStreamBlock(block, message) {
         state: "running",
         ms: null,
         error: "",
-        args: data.args ?? {},
+        goal: data.goal || "",
       });
     } else if (data?.phase === "end") {
       let tool = null;
@@ -490,7 +458,7 @@ function parseAssistantStreamBlock(block, message) {
           state: "running",
           ms: null,
           error: "",
-          args: data.args ?? {},
+          goal: data.goal || "",
         };
         message.tools.push(tool);
       }
@@ -499,8 +467,7 @@ function parseAssistantStreamBlock(block, message) {
         tool.ms = Number(data.ms);
       }
       if (data.error) tool.error = String(data.error);
-      if (data.args !== undefined) tool.args = data.args;
-      if (Object.hasOwn(data, "result")) tool.result = data.result;
+      if (data.goal !== undefined) tool.goal = String(data.goal || "");
       message.status = "Думает…";
     }
   } else if (event === "offers") {

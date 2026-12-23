@@ -1006,6 +1006,18 @@ button { font: inherit; }
   line-height: 1.4;
 }
 .assistant-tool-io { display: grid; gap: 3px; margin-top: 4px; }
+.assistant-tool-goal {
+  margin: 0;
+  padding: 7px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .assistant-tool-io-title {
   color: var(--muted);
   font-size: 10px;
