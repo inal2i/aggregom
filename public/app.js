@@ -311,13 +311,9 @@ function assistantToolsHtml(message, keyBase) {
         t.state === "error" && t.error
           ? `<div class="assistant-tool-error">${esc(t.error)}</div>`
           : "";
-      const toolName =
-        t.name && t.name !== t.label
-          ? `<code class="assistant-tool-name">${esc(t.name)}</code>`
-          : "";
       return `<li class="assistant-tool ${esc(t.state)}">${icon}<div class="assistant-tool-body"><div class="assistant-tool-head"><span class="assistant-tool-label">${esc(
         t.label || t.name
-      )}</span>${toolName}</div>${err}${assistantToolIoHtml(t)}</div>${ms}</li>`;
+      )}</span></div>${err}${assistantToolIoHtml(t)}</div>${ms}</li>`;
     })
     .join("");
   return `<details class="assistant-tools" data-state-key="${esc(keyBase)}-tools"${
