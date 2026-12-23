@@ -286,7 +286,7 @@ function assistantOfferHtml(o) {
 function assistantToolIoHtml(tool) {
   const goalText = String(tool.goal || "").trim();
   if (!goalText) return "";
-  return `<div class="assistant-tool-io"><div class="assistant-tool-io-title">Цель</div><div class="assistant-tool-goal">${esc(goalText)}</div></div>`;
+  return `<div class="assistant-tool-io"><div class="assistant-tool-goal">${esc(goalText)}</div></div>`;
 }
 
 function assistantToolsHtml(message, keyBase) {
