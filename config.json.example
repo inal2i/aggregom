@@ -1,0 +1,31 @@
+{
+  "shop": {
+    "url": "https://partner.example",
+    "login": "user@example.com",
+    "password": "CHANGE_ME",
+    "name": "JAPAN CAR"
+  },
+  "storefront": {
+    "marginPercent": 40,
+    "priceRounding": 10
+  },
+  "server": {
+    "cartTtlDays": 30
+  },
+  "assistant": {
+    "enabled": true,
+    "model": "GigaChat-2-Max",
+    "temperature": 0.2,
+    "maxToolRounds": 15,
+    "maxHistoryMessages": 12,
+    "timeoutMs": 60000,
+    "rateLimitPerMinute": 12,
+    "allowInsecureTls": true,
+    "scope": "GIGACHAT_API_PERS",
+    "baseUrl": "https://api.giga.chat/v1/",
+    "authUrl": "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+  },
+  "mcp": {
+    "token": ""
+  }
+}

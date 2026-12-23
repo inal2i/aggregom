@@ -1,0 +1,11 @@
+node_modules/
+data/
+.env
+config.json
+plans/
+.DS_Store
+*.log
+*.pid
+*.swp
+.idea/
+.vscode/
