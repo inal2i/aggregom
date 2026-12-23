@@ -187,6 +187,68 @@ const ASSISTANT_WELCOME =
 
 const ASSISTANT_SCROLL_THRESHOLD = 80;
 
+const ASSISTANT_HISTORY_KEY = "aggregom.assistant.messages";
+
+function loadAssistantHistory() {
+  try {
+    const raw = localStorage.getItem(ASSISTANT_HISTORY_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      localStorage.removeItem(ASSISTANT_HISTORY_KEY);
+      return;
+    }
+    const messages = parsed
+      .filter((m) => m && typeof m === "object" && (m.role === "user" || m.role === "assistant"))
+      .slice(-200);
+    for (const m of messages) {
+      m.streaming = false;
+      m.status = "";
+      if (!Array.isArray(m.tools)) m.tools = [];
+      if (!Array.isArray(m.offers)) m.offers = [];
+    }
+    state.assistant.messages = messages;
+  } catch {
+    try {
+      localStorage.removeItem(ASSISTANT_HISTORY_KEY);
+    } catch {}
+  }
+}
+
+function saveAssistantHistory() {
+  try {
+    const serialize = (list) =>
+      list.map((m) => ({
+        role: m.role,
+        text: m.text || "",
+        offers: Array.isArray(m.offers) ? m.offers : [],
+        tools: Array.isArray(m.tools) ? m.tools : [],
+        reasoning: m.reasoning || "",
+        error: Boolean(m.error),
+        errorText: m.errorText || "",
+        aborted: Boolean(m.aborted),
+      }));
+    let messages = serialize(state.assistant.messages);
+    const persist = (list) => {
+      if (list.length) {
+        localStorage.setItem(ASSISTANT_HISTORY_KEY, JSON.stringify(list));
+      } else {
+        localStorage.removeItem(ASSISTANT_HISTORY_KEY);
+      }
+    };
+    try {
+      persist(messages);
+    } catch (err) {
+      if (err && err.name === "QuotaExceededError") {
+        const trimmed = messages.slice(-120);
+        persist(trimmed);
+      } else {
+        throw err;
+      }
+    }
+  } catch {}
+}
+
 function assistantNearBottom(box) {
   if (!box) return false;
   return box.scrollHeight - box.scrollTop - box.clientHeight <= ASSISTANT_SCROLL_THRESHOLD;
@@ -385,6 +447,7 @@ function renderAssistantMessages() {
     sendBtn.textContent = a.busy ? "Стоп" : "Отправить";
     sendBtn.classList.toggle("btn-stop", a.busy);
   }
+  saveAssistantHistory();
 }
 
 let assistantRenderRaf = 0;
@@ -1682,8 +1745,9 @@ async function init() {
     document.title = `${name} — поиск и заказ автозапчастей`;
     state.assistant.enabled = Boolean(info?.assistant?.enabled);
     $("#tab-assistant").hidden = !state.assistant.enabled;
-    renderAssistantMessages();
   } catch {}
+  loadAssistantHistory();
+  renderAssistantMessages();
   try {
     const cart = await api("api/cart");
     setCart(cart);
