@@ -425,6 +425,8 @@ function assistantMessageHtml(message, index) {
 function renderAssistantMessages() {
   const box = $("#assistant-messages");
   if (!box) return;
+  const panel = $("#panel-assistant");
+  if (panel) panel.classList.toggle("is-empty", state.assistant.messages.length === 0);
   const a = state.assistant;
   const snapshot = captureAssistantUiState(box);
   const parts = [];
@@ -1145,6 +1147,7 @@ function switchSearchTab(tab) {
   $("#panel-article").hidden = !isArticle;
   $("#panel-car").hidden = !isCar;
   $("#panel-assistant").hidden = !isAssistant;
+  document.body.classList.toggle("assistant-open", isAssistant);
   if (isCar) loadCarManufacturers();
   if (isAssistant) {
     renderAssistantMessages();

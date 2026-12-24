@@ -1184,6 +1184,95 @@ button { font: inherit; }
   border-color: var(--brand);
 }
 
+/* Полноэкранный чат: родительский блок на весь экран */
+body:has(#panel-assistant:not([hidden])),
+body.assistant-open {
+  overflow: hidden;
+}
+
+body:has(#panel-assistant:not([hidden])) .topbar,
+body.assistant-open .topbar {
+  position: sticky;
+  top: 0;
+  z-index: 60;
+}
+
+#panel-assistant:not([hidden]) {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  margin: 0;
+  padding-top: 64px;
+  border-radius: 0;
+  overflow: hidden;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+}
+
+#panel-assistant:not([hidden]) .assistant-head {
+  flex: 0 0 auto;
+  margin-top: 0;
+}
+
+/* Пустой чат: приветствие и поле ввода по центру экрана */
+#panel-assistant.is-empty {
+  justify-content: center;
+}
+
+#panel-assistant.is-empty #assistant-messages {
+  flex: 0 0 auto;
+  height: auto;
+  min-height: 0;
+  max-width: 660px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+#panel-assistant.is-empty #assistant-messages .assistant-msg {
+  max-width: 100%;
+  align-items: center;
+}
+
+#panel-assistant.is-empty #assistant-messages .assistant-bubble {
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 16px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+#panel-assistant.is-empty #assistant-form {
+  flex: 0 0 auto;
+  width: min(620px, calc(100vw - 32px));
+  margin: 26px auto 0;
+  box-shadow: var(--shadow);
+}
+
+/* Обычный вид: сообщения занимают всё пространство, поле ввода прижато к низу */
+#panel-assistant:not(.is-empty) #assistant-messages {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px;
+}
+
+#panel-assistant:not(.is-empty) #assistant-form {
+  margin-top: auto;
+}
+
 @media (max-width: 860px) {
   .topbar { flex-wrap: wrap; }
   .topbar .search-tabs {
@@ -1224,5 +1313,8 @@ button { font: inherit; }
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
+  }
+  #panel-assistant:not([hidden]) {
+    padding-top: 88px;
   }
 }
