@@ -185,6 +185,11 @@ function closeCart() {
 const ASSISTANT_WELCOME =
   "Здравствуйте! Я помогу найти запчасть и сравнить предложения. Напишите артикул, название детали или марку и модель автомобиля.";
 
+const ASSISTANT_SEND_ICON =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2 11 13" /><path d="M22 2 15 22l-4-9-9-4Z" /></svg>';
+const ASSISTANT_STOP_ICON =
+  '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" /></svg>';
+
 const ASSISTANT_SCROLL_THRESHOLD = 80;
 
 const ASSISTANT_HISTORY_KEY = "aggregom.assistant.messages";
@@ -446,8 +451,14 @@ function renderAssistantMessages() {
   restoreAssistantUiState(box, snapshot);
   const sendBtn = $("#assistant-send");
   if (sendBtn) {
-    sendBtn.textContent = a.busy ? "Стоп" : "Отправить";
-    sendBtn.classList.toggle("btn-stop", a.busy);
+    const mode = a.busy ? "stop" : "send";
+    if (sendBtn.dataset.mode !== mode) {
+      sendBtn.dataset.mode = mode;
+      sendBtn.classList.toggle("btn-stop", a.busy);
+      sendBtn.setAttribute("aria-label", a.busy ? "Остановить" : "Отправить");
+      sendBtn.title = a.busy ? "Остановить" : "Отправить";
+      sendBtn.innerHTML = a.busy ? ASSISTANT_STOP_ICON : ASSISTANT_SEND_ICON;
+    }
   }
   saveAssistantHistory();
 }

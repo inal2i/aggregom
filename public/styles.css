@@ -1095,7 +1095,11 @@ button { font: inherit; }
   background: var(--red-bg);
   color: var(--red);
 }
-.assistant-form .btn-stop { background: var(--red); }
+.assistant-form .btn-stop,
+.assistant-form .btn-stop:hover {
+  background: var(--red);
+  border-color: var(--red);
+}
 .assistant-offers { display: grid; gap: 8px; }
 .assistant-offer {
   display: flex;
@@ -1165,11 +1169,18 @@ button { font: inherit; }
   padding: 12px 16px 16px;
   background: var(--panel);
 }
+.assistant-input-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+}
 .assistant-form textarea {
   flex: 1;
   min-width: 0;
+  width: 100%;
   resize: none;
-  padding: 10px 12px;
+  padding: 10px 52px 10px 12px;
   border: 1px solid var(--input-border);
   border-radius: 10px;
   background: var(--input-bg);
@@ -1183,6 +1194,20 @@ button { font: inherit; }
   outline: 3px solid var(--focus-ring);
   border-color: var(--brand);
 }
+.assistant-send {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  width: 34px;
+  height: 34px;
+  min-width: 0;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+}
+.assistant-send svg { display: block; }
 
 /* Полноэкранный чат: родительский блок на весь экран */
 body:has(#panel-assistant:not([hidden])),
@@ -1216,9 +1241,9 @@ body.assistant-open .topbar {
   margin-top: 0;
 }
 
-/* Пустой чат: приветствие и поле ввода по центру экрана */
+/* Пустой чат: приветствие сверху, поле ввода по центру экрана */
 #panel-assistant.is-empty {
-  justify-content: center;
+  justify-content: flex-start;
 }
 
 #panel-assistant.is-empty #assistant-messages {
@@ -1228,12 +1253,12 @@ body.assistant-open .topbar {
   max-width: 660px;
   width: 100%;
   margin: 0 auto;
-  padding: 0;
+  padding: 28px 18px 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
 }
 
 #panel-assistant.is-empty #assistant-messages .assistant-msg {
@@ -1256,7 +1281,7 @@ body.assistant-open .topbar {
 #panel-assistant.is-empty #assistant-form {
   flex: 0 0 auto;
   width: min(620px, calc(100vw - 32px));
-  margin: 26px auto 0;
+  margin: auto;
   box-shadow: var(--shadow);
 }
 
