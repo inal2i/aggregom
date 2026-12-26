@@ -10,76 +10,52 @@
       .trim()
       .slice(0, max);
 
-  function productHref(card) {
+  function nameElementOf(card) {
+    if (card.classList.contains("cart-item")) {
+      return card.querySelector(".cart-item-name");
+    }
+    return card.querySelector(".offer-name");
+  }
+
+  function productInfo(card) {
     const brand = textOf(card.querySelector(".part-brand"), 80);
     const article = textOf(card.querySelector(".part-article"), 80);
     if (!brand || !article) return null;
 
-    let name = "";
-    if (card.classList.contains("cart-item")) {
-      name = textOf(card.querySelector(".cart-item-name"));
-    } else {
-      name = textOf(card.querySelector(".offer-name"));
-    }
+    const nameEl = nameElementOf(card);
+    const name = textOf(nameEl);
 
     const params = new URLSearchParams({ brand, article });
     if (name && name !== "Запчасть") params.set("name", name);
-    return { href: `./product.html?${params.toString()}`, brand, article };
+    return { href: `./product.html?${params.toString()}`, brand, article, name };
   }
 
-  function createLink(info) {
-    const link = document.createElement("a");
-    link.className = LINK_CLASS;
-    link.href = info.href;
-    link.textContent = "Карточка товара →";
-    link.setAttribute("aria-label", `Открыть карточку товара ${info.brand} ${info.article}`);
-    // Не даём клику по ссылке дойти до обработчиков выбора/корзины,
-    // при этом обычный переход по ссылке не отменяем.
-    link.addEventListener("click", (event) => event.stopPropagation());
-    return link;
-  }
-
-  function updateLink(link, info) {
+  function decorateNameLink(link, info) {
     if (link.getAttribute("href") !== info.href) link.href = info.href;
     const label = `Открыть карточку товара ${info.brand} ${info.article}`;
     if (link.getAttribute("aria-label") !== label) link.setAttribute("aria-label", label);
   }
 
-  function findDirectLink(container) {
-    for (const child of container.children) {
-      if (child.classList.contains(LINK_CLASS)) return child;
-    }
-    return null;
-  }
-
-  function ensureLink(container, info) {
-    let link = findDirectLink(container);
-    if (!link) {
-      link = createLink(info);
-      container.appendChild(link);
-    } else {
-      updateLink(link, info);
-    }
-  }
-
-  function findContentContainer(card) {
-    if (card.classList.contains("assistant-offer")) {
-      return card.querySelector(".assistant-offer-main") || card;
-    }
-    if (card.classList.contains("cart-item")) {
-      const line = card.querySelector(".part-line");
-      return line?.parentElement || null;
-    }
-    return null;
-  }
-
   function processCard(card) {
     if (!(card instanceof Element)) return;
-    const info = productHref(card);
+    const info = productInfo(card);
     if (!info) return;
-    const container = findContentContainer(card);
-    if (!container) return;
-    ensureLink(container, info);
+    const nameEl = nameElementOf(card);
+    if (!nameEl) return;
+
+    if (nameEl.tagName === "A" && nameEl.classList.contains(LINK_CLASS)) {
+      decorateNameLink(nameEl, info);
+      return;
+    }
+
+    const link = document.createElement("a");
+    link.className = `${nameEl.className} ${LINK_CLASS}`.trim();
+    link.textContent = nameEl.textContent.trim() || `${info.brand} ${info.article}`;
+    decorateNameLink(link, info);
+    // Не даём клику по названию дойти до обработчиков выбора/корзины,
+    // при этом обычный переход по ссылке не отменяем.
+    link.addEventListener("click", (event) => event.stopPropagation());
+    nameEl.replaceWith(link);
   }
 
   function scan() {

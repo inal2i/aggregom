@@ -534,7 +534,7 @@ button { font: inherit; }
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--line);
+  border: none;
   border-radius: 18px;
   background: var(--panel);
   overflow: hidden;
@@ -571,7 +571,7 @@ body.chat-page-body .topbar {
   justify-content: space-between;
   gap: 12px;
   padding: 12px clamp(14px, 2.5vw, 22px);
-  border-bottom: 1px solid var(--line);
+  border-bottom: none;
   background: var(--panel);
 }
 .assistant-head-info {
@@ -629,12 +629,11 @@ body.chat-page-body .topbar {
 .assistant-msg.assistant .assistant-bubble {
   max-width: min(100%, var(--assistant-content-max-width));
   background: var(--input-bg);
-  border: 1px solid var(--line);
+  border: none;
   color: var(--text);
   border-bottom-left-radius: 5px;
 }
 .assistant-msg.error .assistant-bubble {
-  border-color: var(--red-border);
   background: var(--red-bg);
   color: var(--red);
 }
@@ -655,13 +654,12 @@ body.chat-page-body .topbar {
   max-width: min(88%, var(--assistant-content-max-width));
   padding: 8px 12px;
   border-radius: 12px;
-  border: 1px solid var(--line);
+  border: none;
   background: var(--input-bg);
   color: var(--muted);
   font-size: 13px;
   font-weight: 600;
 }
-.assistant-status.aborted { border-style: dashed; }
 .assistant-spinner {
   flex: 0 0 auto;
   width: 14px;
@@ -677,7 +675,7 @@ body.chat-page-body .topbar {
 .assistant-tools {
   align-self: flex-start;
   max-width: min(88%, var(--assistant-content-max-width));
-  border: 1px solid var(--line);
+  border: none;
   border-radius: 12px;
   background: var(--input-bg);
   color: var(--text);
@@ -724,7 +722,7 @@ body.chat-page-body .topbar {
 .assistant-tool-goal {
   margin: 0;
   padding: 7px 8px;
-  border: 1px solid var(--line);
+  border: none;
   border-radius: 8px;
   background: var(--surface);
   color: var(--text);
@@ -745,7 +743,7 @@ body.chat-page-body .topbar {
   padding: 7px 8px;
   max-height: 220px;
   overflow: auto;
-  border: 1px solid var(--line);
+  border: none;
   border-radius: 8px;
   background: var(--surface);
   color: var(--text);
@@ -787,7 +785,7 @@ body.chat-page-body .topbar {
 .assistant-reasoning {
   align-self: flex-start;
   max-width: min(88%, var(--assistant-content-max-width));
-  border: 1px dashed var(--line);
+  border: none;
   border-radius: 12px;
   background: var(--input-bg);
   color: var(--muted);
@@ -804,9 +802,7 @@ body.chat-page-body .topbar {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.assistant-msg.aborted .assistant-bubble { border-style: dashed; }
 .assistant-error-note {
-  border-color: var(--red-border);
   background: var(--red-bg);
   color: var(--red);
 }
@@ -819,6 +815,7 @@ body.chat-page-body .topbar {
   display: grid;
   gap: 10px;
   width: 100%;
+  max-width: min(100%, var(--assistant-content-max-width));
   min-width: 0;
 }
 .assistant-offer {
@@ -829,7 +826,7 @@ body.chat-page-body .topbar {
   min-width: 0;
   padding: 12px;
   border-radius: 12px;
-  border: 1px solid var(--line);
+  border: none;
   background: var(--input-bg);
   box-shadow: var(--shadow-soft);
 }
@@ -877,7 +874,7 @@ body.chat-page-body .topbar {
 }
 .assistant-in-cart .assistant-cart-link {
   padding: 0 12px;
-  border-left: 1px solid rgba(255, 255, 255, 0.28);
+  border-left: none;
   font-size: 12px;
   white-space: nowrap;
 }
@@ -891,7 +888,7 @@ body.chat-page-body .topbar {
   flex-direction: column;
   gap: 6px;
   padding: 12px clamp(14px, 3vw, 20px) 12px;
-  border-top: 1px solid var(--line);
+  border-top: none;
   background: var(--panel);
 }
 .assistant-input-wrap {
@@ -907,7 +904,7 @@ body.chat-page-body .topbar {
   max-height: 140px;
   resize: none;
   padding: 11px 52px 11px 14px;
-  border: 1px solid var(--input-border);
+  border: none;
   border-radius: 14px;
   background: var(--input-bg);
   color: var(--text);
@@ -919,7 +916,6 @@ body.chat-page-body .topbar {
 .assistant-form textarea::placeholder { color: var(--muted); }
 .assistant-form textarea:focus {
   outline: 3px solid var(--focus-ring);
-  border-color: var(--brand);
 }
 .assistant-form textarea:disabled {
   opacity: 0.65;
