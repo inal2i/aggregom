@@ -1543,30 +1543,6 @@ async function handleAPI(req, res, url) {
       return;
     }
 
-    if (path === "/api/search" && method === "GET") {
-      const q = cleanText(url.searchParams.get("q") || "", 120);
-      if (q.length < 2) {
-        return sendError(res, 400, "Введите минимум 2 символа");
-      }
-      const result = await searchCandidates(q);
-      return sendJSON(res, 200, result);
-    }
-
-    if (path === "/api/offers" && method === "GET") {
-      const brand = cleanText(url.searchParams.get("brand") || "", 80);
-      const article = cleanText(url.searchParams.get("article") || "", 80);
-      const name = cleanText(url.searchParams.get("name") || "", 400);
-      if (!brand || !article) {
-        return sendError(res, 400, "Не указан артикул или бренд");
-      }
-      const result = await getOffers(brand, article, name);
-      return sendJSON(res, 200, {
-        part: result.part,
-        offers: result.offers.map(publicOffer),
-        total: result.total,
-      });
-    }
-
     if (path === "/api/product" && method === "GET") {
       const brand = cleanText(url.searchParams.get("brand") || "", 80);
       const article = cleanText(url.searchParams.get("article") || "", 80);
@@ -1593,49 +1569,6 @@ async function handleAPI(req, res, url) {
         "x-content-type-options": "nosniff",
       });
       return res.end(image.data);
-    }
-
-    if (path === "/api/cars/manufacturers" && method === "GET") {
-      const q = cleanText(url.searchParams.get("q") || "", 80);
-      const manufacturers = await getCarManufacturers(q);
-      return sendJSON(res, 200, { manufacturers });
-    }
-
-    if (path === "/api/cars/models" && method === "GET") {
-      const manufacturerId = positiveInt(url.searchParams.get("manufacturerId"));
-      if (!manufacturerId) return sendError(res, 400, "Не указана марка автомобиля");
-      const models = await getCarModels(manufacturerId);
-      return sendJSON(res, 200, { models });
-    }
-
-    if (path === "/api/cars/vehicles" && method === "GET") {
-      const manufacturerId = positiveInt(url.searchParams.get("manufacturerId"));
-      const modelId = positiveInt(url.searchParams.get("modelId"));
-      if (!manufacturerId || !modelId) {
-        return sendError(res, 400, "Не указана марка или модель автомобиля");
-      }
-      const vehicles = await getCarVehicles(manufacturerId, modelId);
-      return sendJSON(res, 200, { vehicles });
-    }
-
-    if (path === "/api/cars/products" && method === "GET") {
-      const vehicleId = positiveInt(url.searchParams.get("vehicleId"));
-      if (!vehicleId) return sendError(res, 400, "Не выбран автомобиль");
-      const q = cleanText(url.searchParams.get("q") || "", 100).toLowerCase();
-      const products = await getCarProducts(vehicleId, q);
-      return sendJSON(res, 200, { products, total: products.length });
-    }
-
-    if (path === "/api/cars/articles" && method === "GET") {
-      const vehicleId = positiveInt(url.searchParams.get("vehicleId"));
-      const productId = positiveInt(url.searchParams.get("productId"));
-      if (!vehicleId || !productId) {
-        return sendError(res, 400, "Не выбран автомобиль или деталь");
-      }
-      const offset = Math.max(0, Math.floor(numberOr(url.searchParams.get("offset"), 0)));
-      const limit = Math.min(100, Math.max(1, Math.floor(numberOr(url.searchParams.get("limit"), 60))));
-      const data = await getCarArticles(vehicleId, productId, { offset, limit });
-      return sendJSON(res, 200, data);
     }
 
     if (path === "/api/cart" && method === "GET") {

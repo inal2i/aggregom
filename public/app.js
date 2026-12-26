@@ -1,12 +1,5 @@
 const state = {
   cart: { items: [], total: 0, count: 0 },
-  candidates: [],
-  candidateOffers: new Map(),
-  activeIndex: -1,
-  offers: [],
-  offerMap: new Map(),
-  searchSeq: 0,
-  offersSeq: 0,
   cartBusy: false,
   user: null,
   authMode: "login",
@@ -16,29 +9,7 @@ const state = {
     busy: false,
     controller: null,
     offerMap: new Map(),
-    enabled: false,
-  },
-  car: {
-    manufacturers: null,
-    manufacturersLoading: false,
-    brand: null,
-    models: [],
-    modelsLoading: false,
-    model: null,
-    vehicles: [],
-    vehiclesLoading: false,
-    vehicle: null,
-    products: [],
-    productsLoading: false,
-    product: null,
-    productLimit: 60,
-    articles: [],
-    articlesLoading: false,
-    articlesHasMore: false,
-    articlesTotal: 0,
-    articlesSeq: 0,
-    articlesOffset: 0,
-    activeArticleIndex: -1,
+    enabled: true,
   },
 };
 
@@ -138,7 +109,7 @@ function renderCart() {
   clearBtn.disabled = !state.cart.items.length || state.cartBusy;
 
   if (!state.cart.items.length) {
-    itemsEl.innerHTML = `<div class="cart-empty">Корзина пуста.<br />Добавьте запчасти из результатов поиска.</div>`;
+    itemsEl.innerHTML = `<div class="cart-empty">Корзина пуста.<br />Добавьте запчасти из ответа ИИ-помощника.</div>`;
     return;
   }
 
@@ -427,6 +398,28 @@ function assistantMessageHtml(message, index) {
   }">${statusHtml}${assistantToolsHtml(message, keyBase)}${reasoningHtml}${bubbleHtml}${errorNote}${cards}</div>`;
 }
 
+function renderAssistantAvailability() {
+  const enabled = state.assistant.enabled;
+  const input = $("#assistant-input");
+  const send = $("#assistant-send");
+  const clear = $("#assistant-clear");
+  if (input) {
+    input.disabled = !enabled;
+    input.placeholder = enabled
+      ? "Например: масляный фильтр для Toyota Camry 2015"
+      : "ИИ-помощник временно недоступен";
+  }
+  if (send) send.disabled = !enabled;
+  if (clear) clear.hidden = !enabled;
+}
+
+function autoResizeAssistantInput() {
+  const input = $("#assistant-input");
+  if (!input || input.disabled) return;
+  input.style.height = "auto";
+  input.style.height = `${Math.min(input.scrollHeight, 140)}px`;
+}
+
 function renderAssistantMessages() {
   const box = $("#assistant-messages");
   if (!box) return;
@@ -437,7 +430,11 @@ function renderAssistantMessages() {
   const parts = [];
   if (!a.messages.length) {
     parts.push(
-      `<div class="assistant-msg assistant"><div class="assistant-bubble">${esc(ASSISTANT_WELCOME)}</div></div>`
+      `<div class="assistant-msg assistant"><div class="assistant-bubble">${
+        a.enabled
+          ? esc(ASSISTANT_WELCOME)
+          : "ИИ-помощник сейчас недоступен. Попробуйте обновить страницу позже."
+      }</div></div>`
     );
   } else {
     a.messages.forEach((message, index) => {
@@ -570,6 +567,10 @@ function parseAssistantStreamBlock(block, message) {
 }
 
 async function sendAssistant(text) {
+  if (!state.assistant.enabled) {
+    toast("ИИ-помощник временно недоступен", true);
+    return;
+  }
   const q = String(text || "").trim().slice(0, 2000);
   if (!q || state.assistant.busy) return;
   state.assistant.messages.push({ role: "user", text: q });
@@ -676,284 +677,8 @@ async function sendAssistant(text) {
     state.assistant.controller = null;
     renderAssistantMessages();
     scrollAssistant();
+    autoResizeAssistantInput();
     $("#assistant-input")?.focus();
-  }
-}
-
-function showError(message) {
-  const el = $("#search-error");
-  el.textContent = message;
-  el.hidden = false;
-}
-
-function hideError() {
-  $("#search-error").hidden = true;
-}
-
-function candidateOffersKey(candidate) {
-  return `${String(candidate?.brand || "").trim().toUpperCase()}|${String(candidate?.article || "").trim().toUpperCase()}`;
-}
-
-function summarizeOffers(offers) {
-  const prices = offers
-    .map((o) => Number(o?.price))
-    .filter((n) => Number.isFinite(n) && n > 0);
-  const days = offers
-    .map((o) => Math.max(1, Math.round(Number(o?.deliveryDays) || 1)))
-    .filter((n) => Number.isFinite(n));
-  return {
-    count: offers.length,
-    minPrice: prices.length ? Math.min(...prices) : null,
-    maxPrice: prices.length ? Math.max(...prices) : null,
-    minDeliveryDays: days.length ? Math.min(...days) : null,
-  };
-}
-
-function renderCandidateSummary(candidate) {
-  const entry = state.candidateOffers.get(candidateOffersKey(candidate));
-  if (!entry || entry.status === "loading") {
-    return `<span class="candidate-summary muted">Загружаем стоимость и сроки доставки…</span>`;
-  }
-  if (entry.status === "error") {
-    return `<span class="candidate-summary muted">Стоимость и сроки недоступны</span>`;
-  }
-  const summary = entry.data?.summary;
-  if (!summary || !summary.count || summary.minPrice === null) {
-    return `<span class="candidate-summary muted">Нет предложений</span>`;
-  }
-  const priceRange =
-    summary.minPrice === summary.maxPrice
-      ? money(summary.minPrice)
-      : `${money(summary.minPrice)} – ${money(summary.maxPrice)}`;
-  const parts = [`<span class="candidate-price">${esc(priceRange)}</span>`];
-  if (summary.minDeliveryDays !== null) {
-    parts.push(
-      `<span class="candidate-delivery">Мин. срок доставки: ${esc(pluralDays(summary.minDeliveryDays))}</span>`
-    );
-  }
-  parts.push(`<span class="candidate-offers-count">Предложений: ${summary.count}</span>`);
-  return `<span class="candidate-summary">${parts.join("")}</span>`;
-}
-
-function renderCandidates() {
-  const section = $("#candidates-section");
-  const container = $("#candidates");
-  const hint = $("#candidates-hint");
-  if (!state.candidates.length) {
-    section.hidden = true;
-    container.innerHTML = "";
-    return;
-  }
-  section.hidden = false;
-  hint.textContent = `Позиций: ${state.candidates.length}`;
-  container.innerHTML = state.candidates
-    .map(
-      (c, i) => `
-      <button type="button" class="candidate${i === state.activeIndex ? " active" : ""}" data-index="${i}">
-        <span class="candidate-top">
-          <span class="part-brand">${esc(c.brand)}</span>
-          <span class="part-article">${esc(c.article)}</span>
-          ${c.inOwnWarehouse ? `<span class="badge green">на складе</span>` : ""}
-        </span>
-        <span class="candidate-desc">${esc(c.description || "Запчасть")}</span>
-        ${renderCandidateSummary(c)}
-      </button>`
-    )
-    .join("");
-}
-
-async function fetchOffersForCandidate(candidate) {
-  const key = candidateOffersKey(candidate);
-  const existing = state.candidateOffers.get(key);
-  if (existing?.status === "ready") return existing.data;
-  if (existing?.promise) return existing.promise;
-
-  const searchSeq = state.searchSeq;
-  const params = new URLSearchParams({
-    brand: candidate.brand,
-    article: candidate.article,
-    name: candidate.description || "",
-  });
-  const entry = { status: "loading" };
-  entry.promise = api(`api/offers?${params.toString()}`)
-    .then((data) => {
-      const offers = Array.isArray(data.offers) ? data.offers : [];
-      const result = {
-        part: data.part,
-        offers,
-        total: data.total,
-        summary: summarizeOffers(offers),
-      };
-      if (searchSeq === state.searchSeq) {
-        state.candidateOffers.set(key, { status: "ready", data: result });
-        renderCandidates();
-      }
-      return result;
-    })
-    .catch((err) => {
-      if (searchSeq === state.searchSeq) {
-        state.candidateOffers.set(key, { status: "error", error: err.message });
-        renderCandidates();
-      }
-      throw err;
-    });
-  state.candidateOffers.set(key, entry);
-  renderCandidates();
-  return entry.promise;
-}
-
-async function prefetchCandidateOffers(seq) {
-  const list = state.candidates.slice();
-  let cursor = 0;
-  const worker = async () => {
-    while (seq === state.searchSeq) {
-      const index = cursor;
-      cursor += 1;
-      if (index >= list.length) return;
-      try {
-        await fetchOffersForCandidate(list[index]);
-      } catch {}
-    }
-  };
-  const workers = Math.min(4, list.length);
-  await Promise.all(Array.from({ length: workers }, () => worker()));
-}
-
-function renderOfferSkeleton() {
-  const box = $("#offers");
-  box.innerHTML = `<div class="offer-skeleton"></div><div class="offer-skeleton"></div><div class="offer-skeleton"></div>`;
-}
-
-function renderOffers(candidate, data) {
-  state.offers = Array.isArray(data.offers) ? data.offers : [];
-  state.offerMap = new Map(state.offers.map((o) => [o.id, o]));
-
-  const title = $("#offers-title");
-  const subtitle = $("#offers-subtitle");
-  const count = $("#offers-count");
-  const box = $("#offers");
-  const name = data.part?.name || candidate.description || "";
-  title.textContent = `${candidate.brand} ${candidate.article}`;
-  subtitle.textContent = name;
-  count.textContent = `Предложений: ${state.offers.length}`;
-
-  if (!state.offers.length) {
-    box.innerHTML = `<div class="notice">Для этой позиции сейчас нет доступных предложений.</div>`;
-    return;
-  }
-
-  box.innerHTML = state.offers
-    .map((o) => {
-      const badge = o.inStock
-        ? `<span class="badge green">В наличии</span>`
-        : `<span class="badge amber">Под заказ</span>`;
-      const qty = o.quantity > 0 ? `<span>Доступно: ${o.quantity} шт.</span>` : "";
-      const delivery = deliveryLabel(o);
-      const deliveryHtml = delivery ? `<span>${esc(delivery)}</span>` : "";
-      return `
-      <article class="offer">
-        <div class="offer-main">
-          <div class="part-line">
-            <span class="part-brand">${esc(o.brand)}</span>
-            <span class="part-article">${esc(o.article)}</span>
-          </div>
-          <p class="offer-name">${esc(o.name)}</p>
-          <div class="offer-meta">
-            ${badge}
-            ${deliveryHtml}
-            ${qty}
-          </div>
-        </div>
-        <div class="offer-buy">
-          <div class="price">${money(o.price)}</div>
-          <button type="button" class="btn btn-primary btn-sm add-btn" data-offer-id="${esc(o.id)}">В корзину</button>
-        </div>
-      </article>`;
-    })
-    .join("");
-}
-
-function openOffersModal(candidate) {
-  $("#offers-title").textContent = `${candidate.brand} ${candidate.article}`;
-  $("#offers-subtitle").textContent = candidate.description || "";
-  $("#offers-count").textContent = "";
-  $("#offers-overlay").hidden = false;
-  document.body.classList.add("modal-open");
-}
-
-function closeOffers() {
-  state.offersSeq += 1;
-  const overlay = $("#offers-overlay");
-  if (!overlay) return;
-  overlay.hidden = true;
-  document.body.classList.remove("modal-open");
-  const box = $("#offers");
-  if (box) box.innerHTML = "";
-  state.offers = [];
-  state.offerMap = new Map();
-}
-
-async function loadOffers(candidate) {
-  const seq = ++state.offersSeq;
-  openOffersModal(candidate);
-  renderOfferSkeleton();
-
-  try {
-    const data = await fetchOffersForCandidate(candidate);
-    if (seq !== state.offersSeq) return;
-    renderOffers(candidate, data);
-  } catch (err) {
-    if (seq !== state.offersSeq) return;
-    state.offers = [];
-    state.offerMap = new Map();
-    $("#offers-count").textContent = "";
-    $("#offers").innerHTML = `<div class="notice err">${esc(err.message)}</div>`;
-  }
-}
-
-function selectCandidate(index) {
-  const candidate = state.candidates[index];
-  if (!candidate) return;
-  state.activeIndex = index;
-  renderCandidates();
-  loadOffers(candidate);
-}
-
-async function runSearch(query) {
-  const q = String(query || "").trim();
-  if (q.length < 2) {
-    showError("Введите минимум 2 символа");
-    return;
-  }
-  hideError();
-  const seq = ++state.searchSeq;
-  const btn = $("#search-btn");
-  btn.disabled = true;
-  btn.textContent = "Поиск…";
-  closeOffers();
-  state.candidateOffers.clear();
-  $("#candidates-section").hidden = true;
-  $("#empty-state").hidden = true;
-
-  try {
-    const data = await api(`api/search?q=${encodeURIComponent(q)}`);
-    if (seq !== state.searchSeq) return;
-    state.candidates = Array.isArray(data.candidates) ? data.candidates : [];
-    state.activeIndex = -1;
-    renderCandidates();
-    if (!state.candidates.length) {
-      $("#empty-state").hidden = false;
-      return;
-    }
-    prefetchCandidateOffers(seq);
-  } catch (err) {
-    if (seq !== state.searchSeq) return;
-    showError(err.message);
-  } finally {
-    if (seq === state.searchSeq) {
-      btn.disabled = false;
-      btn.textContent = "Найти";
-    }
   }
 }
 
@@ -981,10 +706,6 @@ async function addOfferToCart(offer, btn) {
     btn.disabled = false;
     btn.textContent = label;
   }
-}
-
-async function addToCart(offerId, btn) {
-  await addOfferToCart(state.offerMap.get(offerId), btn);
 }
 
 async function updateCartItem(itemId, quantity) {
@@ -1142,466 +863,7 @@ async function logout() {
   toast("Вы вышли из аккаунта");
 }
 
-function switchSearchTab(tab) {
-  const isCar = tab === "car";
-  const isAssistant = tab === "assistant";
-  if (isAssistant && !state.assistant.enabled) return;
-  const isArticle = !isCar && !isAssistant;
-  $("#hero-title").hidden = isAssistant;
-  $("#hero-lead").hidden = isAssistant;
-  $("#tab-article").classList.toggle("active", isArticle);
-  $("#tab-article").setAttribute("aria-selected", isArticle ? "true" : "false");
-  $("#tab-car").classList.toggle("active", isCar);
-  $("#tab-car").setAttribute("aria-selected", isCar ? "true" : "false");
-  $("#tab-assistant").classList.toggle("active", isAssistant);
-  $("#tab-assistant").setAttribute("aria-selected", isAssistant ? "true" : "false");
-  $("#panel-article").hidden = !isArticle;
-  $("#panel-car").hidden = !isCar;
-  $("#panel-assistant").hidden = !isAssistant;
-  document.body.classList.toggle("assistant-open", isAssistant);
-  if (isCar) loadCarManufacturers();
-  if (isAssistant) {
-    renderAssistantMessages();
-    setTimeout(() => {
-      scrollAssistant({ force: true });
-      $("#assistant-input")?.focus();
-    }, 0);
-  }
-}
-
-const normText = (value) => String(value ?? "").toLowerCase().replace(/ё/g, "е").trim();
-
-function yearRange(item) {
-  const from = item?.yearFrom;
-  const to = item?.yearTo;
-  if (from && to) return `${from}–${to}`;
-  if (from) return `с ${from}`;
-  if (to) return `до ${to}`;
-  return "";
-}
-
-async function loadCarManufacturers() {
-  const car = state.car;
-  if (car.manufacturers || car.manufacturersLoading) return;
-  car.manufacturersLoading = true;
-  renderCarBrands();
-  try {
-    const data = await api("api/cars/manufacturers");
-    car.manufacturers = Array.isArray(data.manufacturers) ? data.manufacturers : [];
-  } catch (err) {
-    car.manufacturers = null;
-    toast(err.message, true);
-  } finally {
-    car.manufacturersLoading = false;
-    renderCarBrands();
-  }
-}
-
-function renderCarBrands() {
-  const car = state.car;
-  const box = $("#car-brand-list");
-  const q = normText($("#car-brand-search").value);
-  if (car.manufacturersLoading) {
-    box.innerHTML = `<div class="car-empty muted">Загружаем марки…</div>`;
-    return;
-  }
-  const list = (car.manufacturers || []).filter(
-    (m) => !q || normText(m.name).includes(q) || normText(m.matchcode).includes(q)
-  );
-  if (!list.length) {
-    box.innerHTML = `<div class="car-empty muted">Марки не найдены</div>`;
-    return;
-  }
-  const shown = list.slice(0, 120);
-  box.innerHTML =
-    shown
-      .map(
-        (m) => `
-        <button type="button" class="car-option${car.brand?.id === m.id ? " active" : ""}" data-brand-id="${esc(m.id)}">
-          <strong>${esc(m.name)}</strong>
-          <span class="muted">${esc(m.letter || "")}</span>
-        </button>`
-      )
-      .join("") +
-    (list.length > shown.length
-      ? `<div class="car-empty muted">Показано ${shown.length} из ${list.length} — уточните запрос</div>`
-      : "");
-}
-
-function renderCarModels() {
-  const car = state.car;
-  const box = $("#car-model-list");
-  if (!car.brand) return;
-  if (car.modelsLoading) {
-    box.innerHTML = `<div class="car-empty muted">Загружаем модели…</div>`;
-    return;
-  }
-  const q = normText($("#car-model-search").value);
-  const list = car.models.filter((m) => !q || normText(m.name).includes(q) || normText(yearRange(m)).includes(q));
-  if (!list.length) {
-    box.innerHTML = `<div class="car-empty muted">Модели не найдены</div>`;
-    return;
-  }
-  const shown = list.slice(0, 200);
-  box.innerHTML =
-    shown
-      .map((m) => {
-        const years = yearRange(m);
-        return `
-        <button type="button" class="car-option car-option-wide${car.model?.id === m.id ? " active" : ""}" data-model-id="${esc(m.id)}">
-          <strong>${esc(m.name)}</strong>
-          ${years ? `<small>${esc(years)}</small>` : ""}
-        </button>`;
-      })
-      .join("") +
-    (list.length > shown.length
-      ? `<div class="car-empty muted">Показано ${shown.length} из ${list.length} — уточните запрос</div>`
-      : "");
-}
-
-function renderCarVehicles() {
-  const car = state.car;
-  const box = $("#car-vehicle-list");
-  if (!car.model) return;
-  if (car.vehiclesLoading) {
-    box.innerHTML = `<div class="car-empty muted">Загружаем модификации…</div>`;
-    return;
-  }
-  const q = normText($("#car-vehicle-search").value);
-  const list = car.vehicles.filter((v) => {
-    if (!q) return true;
-    const haystack = normText(
-      [v.fullName, v.name, v.constructionLabel, v.engineCode, v.bodyType, v.driveType, v.displacement].join(" ")
-    );
-    return haystack.includes(q);
-  });
-  if (!list.length) {
-    box.innerHTML = `<div class="car-empty muted">Модификации не найдены</div>`;
-    return;
-  }
-  box.innerHTML = list
-    .map((v) => {
-      const details = [
-        v.constructionLabel,
-        v.displacement,
-        v.powerPs ? `${Math.round(v.powerPs)} л.с.` : "",
-        v.engineCode ? `двигатель ${v.engineCode}` : "",
-        v.bodyType,
-        v.driveType,
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      return `
-        <button type="button" class="car-option car-option-wide${car.vehicle?.internalId === v.internalId ? " active" : ""}" data-vehicle-id="${esc(v.internalId)}">
-          <strong>${esc(v.fullName || v.name)}</strong>
-          ${details ? `<small>${esc(details)}</small>` : ""}
-        </button>`;
-    })
-    .join("");
-}
-
-function renderCarProducts() {
-  const car = state.car;
-  const box = $("#car-product-list");
-  const more = $("#car-product-more");
-  if (!car.vehicle) return;
-  if (car.productsLoading) {
-    box.innerHTML = `<div class="car-empty muted">Загружаем каталог деталей…</div>`;
-    more.hidden = true;
-    return;
-  }
-  const q = normText($("#car-product-search").value);
-  const filtered = car.products.filter(
-    (p) => !q || normText(p.name).includes(q) || normText(p.group).includes(q)
-  );
-  if (!filtered.length) {
-    box.innerHTML = `<div class="car-empty muted">Детали не найдены</div>`;
-    more.hidden = true;
-    return;
-  }
-  const shown = filtered.slice(0, car.productLimit);
-  box.innerHTML = shown
-    .map(
-      (p) => `
-      <button type="button" class="car-option car-option-wide${car.product?.productId === p.productId ? " active" : ""}" data-product-id="${esc(p.productId)}">
-        <strong>${esc(p.name)}</strong>
-        <small>${esc(p.group || "Каталог")}${p.articleCount ? ` · позиций: ${p.articleCount}` : ""}</small>
-      </button>`
-    )
-    .join("");
-  more.hidden = filtered.length <= shown.length;
-  more.textContent = `Показать ещё (${filtered.length - shown.length})`;
-}
-
-function renderCarArticles() {
-  const car = state.car;
-  const box = $("#car-article-list");
-  const more = $("#car-article-more");
-  const countEl = $("#car-article-count");
-  const titleEl = $("#car-article-title");
-  if (!car.product) return;
-  titleEl.textContent = `Каталог: ${car.product.name}`;
-  if (car.articlesLoading && !car.articles.length) {
-    countEl.textContent = "";
-    box.innerHTML = `<div class="car-empty muted">Загружаем позиции каталога…</div>`;
-    more.hidden = true;
-    return;
-  }
-  if (!car.articles.length) {
-    countEl.textContent = "";
-    box.innerHTML = `<div class="car-empty muted">Для этой детали сейчас нет позиций в каталоге.</div>`;
-    more.hidden = true;
-    return;
-  }
-  countEl.textContent = `Позиций: ${car.articlesTotal || car.articles.length}`;
-  box.innerHTML = car.articles
-    .map((a, index) => {
-      const oem = a.oemNumbers?.length ? `OE: ${a.oemNumbers.join(", ")}` : "";
-      return `
-      <button type="button" class="car-article${car.activeArticleIndex === index ? " active" : ""}" data-article-index="${index}">
-        <span class="car-article-main">
-          <span class="part-line">
-            <span class="part-brand">${esc(a.brand)}</span>
-            <span class="part-article">${esc(a.article)}</span>
-          </span>
-          <span class="car-article-name">${esc(a.productName || car.product.name)}</span>
-          ${oem ? `<span class="car-article-oem">${esc(oem)}</span>` : ""}
-        </span>
-        <span class="car-article-go">Подобрать →</span>
-      </button>`;
-    })
-    .join("");
-  more.hidden = !car.articlesHasMore || car.articlesLoading;
-  more.textContent = car.articlesLoading ? "Загружаем…" : "Показать ещё";
-}
-
-async function selectCarBrand(brand) {
-  const car = state.car;
-  car.brand = brand;
-  car.model = null;
-  car.models = [];
-  car.vehicles = [];
-  car.vehicle = null;
-  car.products = [];
-  car.product = null;
-  car.articles = [];
-  car.articlesHasMore = false;
-  car.articlesTotal = 0;
-  car.articlesSeq += 1;
-  car.activeArticleIndex = -1;
-
-  $("#car-brand-picked").textContent = brand.name;
-  $("#car-model-picked").textContent = "";
-  $("#car-vehicle-picked").textContent = "";
-  $("#car-product-picked").textContent = "";
-  $("#car-model-step").hidden = false;
-  $("#car-vehicle-step").hidden = true;
-  $("#car-product-step").hidden = true;
-  $("#car-article-step").hidden = true;
-  $("#car-model-search").value = "";
-  $("#car-vehicle-search").value = "";
-  $("#car-product-search").value = "";
-  renderCarBrands();
-  renderCarModels();
-
-  car.modelsLoading = true;
-  renderCarModels();
-  try {
-    const data = await api(`api/cars/models?manufacturerId=${encodeURIComponent(brand.id)}`);
-    if (car.brand !== brand) return;
-    car.models = Array.isArray(data.models) ? data.models : [];
-  } catch (err) {
-    if (car.brand !== brand) return;
-    car.models = [];
-    toast(err.message, true);
-  } finally {
-    if (car.brand === brand) {
-      car.modelsLoading = false;
-      renderCarModels();
-    }
-  }
-}
-
-async function selectCarModel(model) {
-  const car = state.car;
-  if (!car.brand) return;
-  car.model = model;
-  car.vehicle = null;
-  car.vehicles = [];
-  car.products = [];
-  car.product = null;
-  car.articles = [];
-  car.articlesHasMore = false;
-  car.articlesTotal = 0;
-  car.articlesSeq += 1;
-  car.activeArticleIndex = -1;
-
-  $("#car-model-picked").textContent = model.name;
-  $("#car-vehicle-picked").textContent = "";
-  $("#car-product-picked").textContent = "";
-  $("#car-vehicle-step").hidden = false;
-  $("#car-product-step").hidden = true;
-  $("#car-article-step").hidden = true;
-  $("#car-vehicle-search").value = "";
-  $("#car-product-search").value = "";
-  renderCarModels();
-  renderCarVehicles();
-
-  car.vehiclesLoading = true;
-  renderCarVehicles();
-  const brand = car.brand;
-  try {
-    const params = new URLSearchParams({
-      manufacturerId: String(brand.id),
-      modelId: String(model.id),
-    });
-    const data = await api(`api/cars/vehicles?${params.toString()}`);
-    if (car.model !== model || car.brand !== brand) return;
-    car.vehicles = Array.isArray(data.vehicles) ? data.vehicles : [];
-  } catch (err) {
-    if (car.model !== model || car.brand !== brand) return;
-    car.vehicles = [];
-    toast(err.message, true);
-  } finally {
-    if (car.model === model && car.brand === brand) {
-      car.vehiclesLoading = false;
-      renderCarVehicles();
-    }
-  }
-}
-
-async function selectCarVehicle(vehicle) {
-  const car = state.car;
-  car.vehicle = vehicle;
-  car.products = [];
-  car.product = null;
-  car.articles = [];
-  car.articlesHasMore = false;
-  car.articlesTotal = 0;
-  car.articlesSeq += 1;
-  car.activeArticleIndex = -1;
-
-  $("#car-vehicle-picked").textContent = vehicle.fullName || vehicle.name;
-  $("#car-product-picked").textContent = "";
-  $("#car-product-step").hidden = false;
-  $("#car-article-step").hidden = true;
-  $("#car-product-search").value = "";
-  car.productLimit = 60;
-  renderCarVehicles();
-  renderCarProducts();
-
-  car.productsLoading = true;
-  renderCarProducts();
-  try {
-    const data = await api(`api/cars/products?vehicleId=${encodeURIComponent(vehicle.internalId)}`);
-    if (car.vehicle !== vehicle) return;
-    car.products = Array.isArray(data.products) ? data.products : [];
-  } catch (err) {
-    if (car.vehicle !== vehicle) return;
-    car.products = [];
-    toast(err.message, true);
-  } finally {
-    if (car.vehicle === vehicle) {
-      car.productsLoading = false;
-      renderCarProducts();
-    }
-  }
-}
-
-async function loadCarArticles(product, offset, append) {
-  const car = state.car;
-  if (!car.vehicle) return;
-  const seq = ++car.articlesSeq;
-  car.articlesLoading = true;
-  if (!append) {
-    car.articles = [];
-    car.articlesTotal = 0;
-    car.articlesHasMore = false;
-    car.activeArticleIndex = -1;
-    car.articlesOffset = 0;
-  }
-  renderCarArticles();
-  const params = new URLSearchParams({
-    vehicleId: String(car.vehicle.internalId),
-    productId: String(product.productId),
-    offset: String(offset || 0),
-    limit: "60",
-  });
-  try {
-    const data = await api(`api/cars/articles?${params.toString()}`);
-    if (seq !== car.articlesSeq) return;
-    const list = Array.isArray(data.articles) ? data.articles : [];
-    car.articles = append ? [...car.articles, ...list] : list;
-    car.articlesTotal = Number(data.total) || car.articles.length;
-    car.articlesHasMore = Boolean(data.hasMore) && list.length > 0;
-    car.articlesOffset = Number.isFinite(Number(data.nextOffset))
-      ? Number(data.nextOffset)
-      : (offset || 0) + list.length;
-  } catch (err) {
-    if (seq !== car.articlesSeq) return;
-    if (!append) car.articles = [];
-    toast(err.message, true);
-  } finally {
-    if (seq === car.articlesSeq) {
-      car.articlesLoading = false;
-      renderCarArticles();
-    }
-  }
-}
-
-async function selectCarProduct(product) {
-  const car = state.car;
-  car.product = product;
-  $("#car-product-picked").textContent = product.name;
-  $("#car-article-step").hidden = false;
-  renderCarProducts();
-  await loadCarArticles(product, 0, false);
-}
-
-async function showCatalogOffers(article, index) {
-  const car = state.car;
-  car.activeArticleIndex = index;
-  renderCarArticles();
-  hideError();
-  $("#empty-state").hidden = true;
-  const candidate = {
-    brand: article.brand,
-    article: article.article,
-    description: article.productName || car.product?.name || "",
-  };
-  await loadOffers(candidate);
-}
-
 function bindEvents() {
-  $("#search-form").addEventListener("submit", (e) => {
-    e.preventDefault();
-    runSearch($("#search-input").value);
-  });
-
-  document.querySelectorAll("[data-query]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const q = btn.dataset.query;
-      $("#search-input").value = q;
-      runSearch(q);
-    });
-  });
-
-  $("#candidates").addEventListener("click", (e) => {
-    const btn = e.target.closest(".candidate");
-    if (!btn) return;
-    selectCandidate(Number(btn.dataset.index));
-  });
-
-  $("#offers").addEventListener("click", (e) => {
-    const btn = e.target.closest(".add-btn");
-    if (!btn) return;
-    addToCart(btn.dataset.offerId, btn);
-  });
-  $("#offers-close").addEventListener("click", closeOffers);
-  $("#offers-overlay").addEventListener("click", (e) => {
-    if (e.target === e.currentTarget) closeOffers();
-  });
-
   $("#cart-toggle").addEventListener("click", () => {
     if ($("#cart-drawer").hidden) openCart();
     else closeCart();
@@ -1610,8 +872,7 @@ function bindEvents() {
   $("#drawer-overlay").addEventListener("click", closeCart);
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (!$("#offers-overlay").hidden) closeOffers();
-    else if (!$("#auth-overlay").hidden) closeAuth();
+    if (!$("#auth-overlay").hidden) closeAuth();
     else if (!$("#cart-drawer").hidden) closeCart();
   });
 
@@ -1627,58 +888,6 @@ function bindEvents() {
     btn.addEventListener("click", () => setAuthMode(btn.dataset.authTab));
   });
   $("#auth-form").addEventListener("submit", submitAuth);
-
-  $("#tab-article").addEventListener("click", () => switchSearchTab("article"));
-  $("#tab-car").addEventListener("click", () => switchSearchTab("car"));
-  $("#tab-assistant").addEventListener("click", () => switchSearchTab("assistant"));
-
-  $("#car-brand-search").addEventListener("input", renderCarBrands);
-  $("#car-brand-list").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-brand-id]");
-    if (!btn) return;
-    const brand = (state.car.manufacturers || []).find((m) => String(m.id) === btn.dataset.brandId);
-    if (brand) selectCarBrand(brand);
-  });
-  $("#car-model-search").addEventListener("input", renderCarModels);
-  $("#car-model-list").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-model-id]");
-    if (!btn) return;
-    const model = state.car.models.find((m) => String(m.id) === btn.dataset.modelId);
-    if (model) selectCarModel(model);
-  });
-  $("#car-vehicle-search").addEventListener("input", renderCarVehicles);
-  $("#car-vehicle-list").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-vehicle-id]");
-    if (!btn) return;
-    const vehicle = state.car.vehicles.find((v) => String(v.internalId) === btn.dataset.vehicleId);
-    if (vehicle) selectCarVehicle(vehicle);
-  });
-  $("#car-product-search").addEventListener("input", () => {
-    state.car.productLimit = 60;
-    renderCarProducts();
-  });
-  $("#car-product-more").addEventListener("click", () => {
-    state.car.productLimit += 60;
-    renderCarProducts();
-  });
-  $("#car-product-list").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-product-id]");
-    if (!btn) return;
-    const product = state.car.products.find((p) => String(p.productId) === btn.dataset.productId);
-    if (product) selectCarProduct(product);
-  });
-  $("#car-article-more").addEventListener("click", () => {
-    if (state.car.product && !state.car.articlesLoading) {
-      loadCarArticles(state.car.product, state.car.articlesOffset, true);
-    }
-  });
-  $("#car-article-list").addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-article-index]");
-    if (!btn) return;
-    const index = Number(btn.dataset.articleIndex);
-    const article = state.car.articles[index];
-    if (article) showCatalogOffers(article, index);
-  });
 
   $("#cart-items").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-action]");
@@ -1712,14 +921,16 @@ function bindEvents() {
     }
     const input = $("#assistant-input");
     const q = input.value.trim();
-    if (!q) return;
+    if (!q || input.disabled) return;
     input.value = "";
+    autoResizeAssistantInput();
     sendAssistant(q);
   });
+  $("#assistant-input").addEventListener("input", autoResizeAssistantInput);
   $("#assistant-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (state.assistant.busy) return;
+      if (state.assistant.busy || e.currentTarget.disabled) return;
       $("#assistant-form").requestSubmit();
     }
   });
@@ -1747,6 +958,14 @@ async function init() {
   bindEvents();
   renderCart();
   renderAuth();
+  loadAssistantHistory();
+  renderAssistantMessages();
+  renderAssistantAvailability();
+  if (window.matchMedia?.("(min-width: 721px)").matches) {
+    setTimeout(() => {
+      if (!$("#assistant-input")?.disabled) $("#assistant-input")?.focus();
+    }, 0);
+  }
   try {
     const auth = await api("api/auth/me");
     state.user = auth?.user || null;
@@ -1756,12 +975,11 @@ async function init() {
     const info = await api("api/info");
     const name = info?.store?.name || "Автозапчасти";
     $("#store-name").textContent = name;
-    document.title = `${name} — поиск и заказ автозапчастей`;
+    document.title = `${name} — ИИ-поиск и подбор автозапчастей`;
     state.assistant.enabled = Boolean(info?.assistant?.enabled);
-    $("#tab-assistant").hidden = !state.assistant.enabled;
+    renderAssistantAvailability();
+    renderAssistantMessages();
   } catch {}
-  loadAssistantHistory();
-  renderAssistantMessages();
   try {
     const cart = await api("api/cart");
     setCart(cart);

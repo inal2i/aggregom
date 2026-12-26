@@ -2,48 +2,21 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Автозапчасти — поиск и заказ</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Автозапчасти — ИИ-поиск и заказ</title>
   <script src="./theme.js"></script>
   <link rel="stylesheet" href="./styles.css" />
   <link rel="stylesheet" href="./product.css" />
 </head>
-<body>
+<body class="chat-page-body">
   <header class="topbar">
     <a class="brand" href="./" aria-label="На главную">
       <span class="brand-mark">А</span>
       <span class="brand-text">
         <strong id="store-name">Автозапчасти</strong>
-        <span class="muted">поиск и подбор деталей</span>
+        <span class="muted">ИИ-поиск запчастей</span>
       </span>
     </a>
-    <div class="search-tabs" role="tablist" aria-label="Способ поиска">
-      <button
-        type="button"
-        class="search-tab active"
-        id="tab-article"
-        role="tab"
-        aria-selected="true"
-        aria-controls="panel-article"
-      >По артикулу</button>
-      <button
-        type="button"
-        class="search-tab"
-        id="tab-car"
-        role="tab"
-        aria-selected="false"
-        aria-controls="panel-car"
-      >По автомобилю</button>
-      <button
-        type="button"
-        class="search-tab"
-        id="tab-assistant"
-        role="tab"
-        aria-selected="false"
-        aria-controls="panel-assistant"
-        hidden
-      >ИИ-подбор</button>
-    </div>
     <div class="topbar-actions">
       <button type="button" class="btn icon-btn theme-toggle" id="theme-toggle" aria-label="Переключить тему" title="Переключить тему">
         <span class="theme-icon" aria-hidden="true"></span>
@@ -59,172 +32,37 @@
     </div>
   </header>
 
-  <main class="page">
-    <section class="hero">
-      <h1 id="hero-title">Найдите нужную запчасть</h1>
-      <p class="hero-lead" id="hero-lead">
-        Введите артикул, бренд или название детали — покажем доступные предложения,
-        сроки доставки и актуальные цены.
-      </p>
-
-      <div id="panel-article">
-        <form id="search-form" class="search-form" role="search">
-          <input
-            id="search-input"
-            name="q"
-            type="search"
-            autocomplete="off"
-            minlength="2"
-            maxlength="120"
-            placeholder="Например: OC90, 270-40416 или масляный фильтр"
-            aria-label="Поиск запчастей"
-            required
-          />
-          <button type="submit" class="btn btn-primary search-btn" id="search-btn">Найти</button>
-        </form>
-
-        <div class="popular" aria-label="Популярные запросы">
-          <span class="muted">Часто ищут:</span>
-          <button type="button" class="chip" data-query="масляный фильтр">масляный фильтр</button>
-          <button type="button" class="chip" data-query="тормозные колодки">тормозные колодки</button>
-          <button type="button" class="chip" data-query="свечи зажигания">свечи зажигания</button>
-          <button type="button" class="chip" data-query="фильтр салона">фильтр салона</button>
+  <main class="page chat-page">
+    <section id="panel-assistant" class="assistant-panel" aria-label="Чат с ИИ-помощником">
+      <div class="assistant-head">
+        <div class="assistant-head-info">
+          <span class="assistant-head-title">Подбор запчастей с ИИ</span>
+          <span class="assistant-head-subtitle muted">Артикул, название детали или марка и модель автомобиля</span>
         </div>
+        <button type="button" class="btn btn-ghost btn-sm" id="assistant-clear">Стереть память</button>
       </div>
-
-      <div id="panel-car" class="car-panel" hidden>
-        <p class="muted car-lead">
-          Выберите марку, модель и модификацию автомобиля — подберём детали из каталога
-          и покажем доступные предложения.
-        </p>
-
-        <div class="car-step">
-          <div class="car-step-head">
-            <span class="car-step-num">1</span>
-            <strong>Марка автомобиля</strong>
-            <span class="muted" id="car-brand-picked"></span>
-          </div>
-          <input
-            id="car-brand-search"
-            class="car-input"
-            type="search"
-            placeholder="Поиск марки: Toyota, Nissan, Lada…"
-            autocomplete="off"
-            aria-label="Поиск марки автомобиля"
-          />
-          <div id="car-brand-list" class="car-list"></div>
-        </div>
-
-        <div class="car-step" id="car-model-step" hidden>
-          <div class="car-step-head">
-            <span class="car-step-num">2</span>
-            <strong>Модель</strong>
-            <span class="muted" id="car-model-picked"></span>
-          </div>
-          <input
-            id="car-model-search"
-            class="car-input"
-            type="search"
-            placeholder="Поиск модели"
-            autocomplete="off"
-            aria-label="Поиск модели автомобиля"
-          />
-          <div id="car-model-list" class="car-list"></div>
-        </div>
-
-        <div class="car-step" id="car-vehicle-step" hidden>
-          <div class="car-step-head">
-            <span class="car-step-num">3</span>
-            <strong>Модификация</strong>
-            <span class="muted" id="car-vehicle-picked"></span>
-          </div>
-          <input
-            id="car-vehicle-search"
-            class="car-input"
-            type="search"
-            placeholder="Поиск по двигателю, кузову или году"
-            autocomplete="off"
-            aria-label="Поиск модификации автомобиля"
-          />
-          <div id="car-vehicle-list" class="car-list"></div>
-        </div>
-
-        <div class="car-step" id="car-product-step" hidden>
-          <div class="car-step-head">
-            <span class="car-step-num">4</span>
-            <strong>Узел или деталь</strong>
-            <span class="muted" id="car-product-picked"></span>
-          </div>
-          <input
-            id="car-product-search"
-            class="car-input"
-            type="search"
-            placeholder="Поиск по каталогу: фильтр, колодки, генератор…"
-            autocomplete="off"
-            aria-label="Поиск детали в каталоге"
-          />
-          <div id="car-product-list" class="car-list car-list-products"></div>
-          <button type="button" class="btn btn-ghost btn-sm" id="car-product-more" hidden>
-            Показать ещё
+      <div id="assistant-messages" class="assistant-messages" aria-live="polite"></div>
+      <form id="assistant-form" class="assistant-form">
+        <div class="assistant-input-wrap">
+          <textarea
+            id="assistant-input"
+            rows="1"
+            maxlength="2000"
+            placeholder="Например: масляный фильтр для Toyota Camry 2015"
+            aria-label="Сообщение ассистенту"
+          ></textarea>
+          <button
+            type="submit"
+            class="btn btn-primary assistant-send"
+            id="assistant-send"
+            aria-label="Отправить"
+            title="Отправить"
+          >
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2 11 13" /><path d="M22 2 15 22l-4-9-9-4Z" /></svg>
           </button>
         </div>
-
-        <div class="car-step" id="car-article-step" hidden>
-          <div class="car-step-head">
-            <span class="car-step-num">5</span>
-            <strong id="car-article-title">Позиции каталога</strong>
-            <span class="muted" id="car-article-count"></span>
-          </div>
-          <div id="car-article-list" class="car-articles"></div>
-          <button type="button" class="btn btn-ghost btn-sm" id="car-article-more" hidden>
-            Показать ещё
-          </button>
-        </div>
-      </div>
-
-      <div id="panel-assistant" class="assistant-panel" hidden>
-        <div class="assistant-head">
-          <span class="assistant-head-title">Чат с ИИ-помощником</span>
-          <button type="button" class="btn btn-ghost btn-sm" id="assistant-clear">Стереть память</button>
-        </div>
-        <div id="assistant-messages" class="assistant-messages" aria-live="polite"></div>
-        <form id="assistant-form" class="assistant-form">
-          <div class="assistant-input-wrap">
-            <textarea
-              id="assistant-input"
-              rows="2"
-              maxlength="2000"
-              placeholder="Например: масляный фильтр для Toyota Camry 2015"
-              aria-label="Сообщение ассистенту"
-            ></textarea>
-            <button
-              type="submit"
-              class="btn btn-primary assistant-send"
-              id="assistant-send"
-              aria-label="Отправить"
-              title="Отправить"
-            >
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 2 11 13" /><path d="M22 2 15 22l-4-9-9-4Z" /></svg>
-            </button>
-          </div>
-        </form>
-      </div>
-    </section>
-
-    <section id="search-error" class="notice err" hidden></section>
-
-    <section id="candidates-section" class="section" hidden>
-      <div class="section-head">
-        <h2>Найденные позиции</h2>
-        <span class="muted" id="candidates-hint"></span>
-      </div>
-      <div id="candidates" class="candidates"></div>
-    </section>
-
-    <section id="empty-state" class="section empty-state" hidden>
-      <div class="empty-icon" aria-hidden="true">🔎</div>
-      <h2>Ничего не найдено</h2>
-      <p class="muted">Проверьте артикул или попробуйте изменить запрос.</p>
+        <p class="assistant-hint muted">Enter — отправить, Shift+Enter — новая строка</p>
+      </form>
     </section>
   </main>
 
@@ -284,22 +122,6 @@
         <div id="auth-error" class="notice err" hidden></div>
         <button type="submit" class="btn btn-primary auth-submit" id="auth-submit">Войти</button>
       </form>
-    </div>
-  </div>
-
-  <div id="offers-overlay" class="modal-overlay" hidden>
-    <div class="modal offers-modal" role="dialog" aria-modal="true" aria-labelledby="offers-title">
-      <div class="modal-head offers-modal-head">
-        <div>
-          <h2 id="offers-title">Предложения</h2>
-          <p class="muted" id="offers-subtitle"></p>
-        </div>
-        <div class="offers-modal-actions">
-          <span class="badge" id="offers-count"></span>
-          <button type="button" class="btn btn-ghost icon-btn" id="offers-close" aria-label="Закрыть окно предложений">✕</button>
-        </div>
-      </div>
-      <div id="offers" class="offers offers-modal-body"></div>
     </div>
   </div>
 

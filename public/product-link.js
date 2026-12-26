@@ -1,9 +1,8 @@
 (() => {
   "use strict";
 
-  const CARD_SELECTOR = ".offer, .candidate, .car-article, .cart-item, .assistant-offer";
+  const CARD_SELECTOR = ".cart-item, .assistant-offer";
   const LINK_CLASS = "product-card-link";
-  const WRAP_CLASS = "product-link-wrap";
 
   const textOf = (node, max = 400) =>
     String(node?.textContent ?? "")
@@ -17,11 +16,7 @@
     if (!brand || !article) return null;
 
     let name = "";
-    if (card.classList.contains("candidate")) {
-      name = textOf(card.querySelector(".candidate-desc"));
-    } else if (card.classList.contains("car-article")) {
-      name = textOf(card.querySelector(".car-article-name"));
-    } else if (card.classList.contains("cart-item")) {
+    if (card.classList.contains("cart-item")) {
       name = textOf(card.querySelector(".cart-item-name"));
     } else {
       name = textOf(card.querySelector(".offer-name"));
@@ -67,28 +62,7 @@
     }
   }
 
-  function processButtonCard(card, kind, wrapperClass) {
-    const info = productHref(card);
-    if (!info) return;
-    const parent = card.parentElement;
-    if (!parent) return;
-
-    if (parent.classList.contains(wrapperClass) && parent.classList.contains(WRAP_CLASS)) {
-      ensureLink(parent, info);
-      return;
-    }
-
-    const wrapper = document.createElement("div");
-    wrapper.className = `${WRAP_CLASS} ${wrapperClass}`;
-    parent.insertBefore(wrapper, card);
-    wrapper.appendChild(card);
-    ensureLink(wrapper, info);
-  }
-
   function findContentContainer(card) {
-    if (card.classList.contains("offer")) {
-      return card.querySelector(".offer-main") || card;
-    }
     if (card.classList.contains("assistant-offer")) {
       return card.querySelector(".assistant-offer-main") || card;
     }
@@ -101,14 +75,6 @@
 
   function processCard(card) {
     if (!(card instanceof Element)) return;
-    if (card.classList.contains("candidate")) {
-      processButtonCard(card, "candidate", "product-link-wrap-candidate");
-      return;
-    }
-    if (card.classList.contains("car-article")) {
-      processButtonCard(card, "article", "product-link-wrap-article");
-      return;
-    }
     const info = productHref(card);
     if (!info) return;
     const container = findContentContainer(card);

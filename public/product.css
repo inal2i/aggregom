@@ -1,20 +1,4 @@
 /* Ссылки на карточку товара на главной странице */
-.product-link-wrap {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-}
-.product-link-wrap-candidate {
-  width: 100%;
-  max-width: none;
-}
-.product-link-wrap-candidate > .candidate {
-  width: 100%;
-  max-width: none;
-}
-.product-link-wrap-article > .car-article {
-  width: 100%;
-}
 .product-card-link {
   display: inline-flex;
   align-items: center;
@@ -37,7 +21,6 @@
   outline-offset: 2px;
   border-radius: 4px;
 }
-.offer-main > .product-card-link,
 .assistant-offer-main > .product-card-link,
 .cart-item > div > .product-card-link {
   margin-top: 2px;
