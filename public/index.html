@@ -41,6 +41,12 @@
         </div>
         <button type="button" class="btn btn-ghost btn-sm" id="assistant-clear">Стереть память</button>
       </div>
+      <button type="button" class="vehicle-inline" id="vehicle-open" aria-haspopup="dialog">
+        <img id="vehicle-inline-photo" class="vehicle-inline-photo" alt="" hidden />
+        <span class="vehicle-inline-icon" id="vehicle-inline-icon" aria-hidden="true">🚗</span>
+        <span class="vehicle-inline-text" id="vehicle-inline-text">Укажите VIN — подберём запчасти для вашего автомобиля</span>
+        <span class="vehicle-inline-action" id="vehicle-inline-action">Указать</span>
+      </button>
       <div id="assistant-messages" class="assistant-messages" aria-live="polite"></div>
       <form id="assistant-form" class="assistant-form">
         <div class="assistant-input-wrap">
@@ -125,9 +131,63 @@
     </div>
   </div>
 
+  <div id="vehicle-overlay" class="modal-overlay" hidden>
+    <div class="modal vehicle-modal" role="dialog" aria-modal="true" aria-labelledby="vehicle-modal-title">
+      <div class="modal-head">
+        <h2 id="vehicle-modal-title">Мой автомобиль</h2>
+        <button type="button" class="btn btn-ghost icon-btn" id="vehicle-close" aria-label="Закрыть">✕</button>
+      </div>
+      <div id="vehicle-card" class="vehicle-card" hidden>
+        <div id="vehicle-card-photo-wrap" class="vehicle-card-photo" hidden>
+          <img id="vehicle-card-photo" alt="Фото документа или автомобиля" />
+        </div>
+        <div class="vehicle-card-info">
+          <strong id="vehicle-card-title"></strong>
+          <p id="vehicle-card-meta" class="muted"></p>
+          <p id="vehicle-card-vin" class="vehicle-card-vin"></p>
+          <p id="vehicle-card-warning" class="vehicle-warning" hidden></p>
+        </div>
+      </div>
+      <form id="vehicle-form" class="vehicle-form" novalidate>
+        <label class="field">
+          <span>VIN или Frame-номер</span>
+          <input
+            id="vehicle-vin"
+            name="vin"
+            type="text"
+            maxlength="40"
+            autocomplete="off"
+            autocapitalize="characters"
+            spellcheck="false"
+            placeholder="Например, XW8ZZZ61ZEG012345"
+            aria-describedby="vehicle-hint"
+          />
+        </label>
+        <p id="vehicle-hint" class="vehicle-hint muted">17 символов для VIN или от 5 символов для Frame-номера.</p>
+        <div class="vehicle-photo-actions">
+          <input class="vehicle-photo-file" id="vehicle-gallery-input" type="file" accept="image/*" hidden />
+          <input class="vehicle-photo-file" id="vehicle-camera-input" type="file" accept="image/*" capture="environment" hidden />
+          <button type="button" class="btn" id="vehicle-gallery-btn">🖼 Галерея</button>
+          <button type="button" class="btn vehicle-camera-btn" id="vehicle-camera-btn">📷 Камера</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="vehicle-photo-clear" hidden>Убрать фото</button>
+        </div>
+        <p id="vehicle-photo-status" class="vehicle-photo-status" role="status" hidden></p>
+        <div id="vehicle-photo-box" class="vehicle-photo-box" hidden>
+          <img id="vehicle-photo-preview" alt="Фото для распознавания VIN" />
+        </div>
+        <div id="vehicle-candidates" class="vehicle-candidates" hidden></div>
+        <div class="vehicle-modal-actions">
+          <button type="submit" class="btn btn-primary" id="vehicle-save">Сохранить</button>
+          <button type="button" class="btn btn-ghost" id="vehicle-clear" hidden>Очистить</button>
+        </div>
+        <p class="vehicle-privacy muted">Фото обрабатывается в браузере и не отправляется на сервер. Перед сохранением проверьте распознанный VIN.</p>
+      </form>
+    </div>
+  </div>
+
   <div id="toast" class="toast" role="status" hidden></div>
 
   <script src="./product-link.js"></script>
-  <script src="./app.js"></script>
+  <script type="module" src="./app.js"></script>
 </body>
 </html>

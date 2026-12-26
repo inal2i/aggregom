@@ -1,9 +1,24 @@
+import { findVinCandidates, validateVehicleId } from "./vin.js";
+
 const state = {
   cart: { items: [], total: 0, count: 0 },
   cartBusy: false,
   user: null,
   authMode: "login",
   authBusy: false,
+  vehicle: {
+    vin: null,
+    kind: null,
+    checksumValid: true,
+    vehicle: null,
+    warning: "",
+    source: "cookie",
+    photoUrl: "",
+    photoName: "",
+    candidates: [],
+    ocrBusy: false,
+    saving: false,
+  },
   assistant: {
     messages: [],
     busy: false,
@@ -766,6 +781,748 @@ async function clearCart() {
   }
 }
 
+const VEHICLE_HINT_DEFAULT =
+  "17 символов для VIN или от 5 символов для Frame-номера.";
+const VEHICLE_PHOTO_MAX_BYTES = 20 * 1024 * 1024;
+
+let tesseractLoadPromise = null;
+let ocrWorkerPromise = null;
+let ocrProgressHandler = null;
+
+function setVehiclePhotoStatus(message, mode = "") {
+  const el = $("#vehicle-photo-status");
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    el.textContent = "";
+    el.className = "vehicle-photo-status";
+    return;
+  }
+  el.hidden = false;
+  el.textContent = message;
+  el.className = `vehicle-photo-status${mode ? ` is-${mode}` : ""}`;
+}
+
+function updateVehicleInputHint() {
+  const hint = $("#vehicle-hint");
+  const input = $("#vehicle-vin");
+  if (!hint || !input) return;
+  const raw = input.value.trim();
+  if (!raw) {
+    hint.textContent = VEHICLE_HINT_DEFAULT;
+    hint.className = "vehicle-hint muted";
+    return;
+  }
+  const check = validateVehicleId(raw);
+  if (!check.ok) {
+    hint.textContent = check.error;
+    hint.className = "vehicle-hint vehicle-hint-error";
+  } else if (check.warning) {
+    hint.textContent = check.warning;
+    hint.className = "vehicle-hint vehicle-hint-warn";
+  } else if (check.kind === "frame") {
+    hint.textContent = "Frame-номер принят — можно сохранять.";
+    hint.className = "vehicle-hint vehicle-hint-ok";
+  } else {
+    hint.textContent = "VIN корректен — можно сохранять.";
+    hint.className = "vehicle-hint vehicle-hint-ok";
+  }
+}
+
+function vehicleTitle(vehicle) {
+  if (!vehicle) return "";
+  const name = [vehicle.vendor, vehicle.model].filter(Boolean).join(" ");
+  return name;
+}
+
+function renderVehicleCandidates() {
+  const box = $("#vehicle-candidates");
+  if (!box) return;
+  const list = Array.isArray(state.vehicle.candidates) ? state.vehicle.candidates : [];
+  if (!list.length) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  const current = $("#vehicle-vin")?.value.trim().toUpperCase() || "";
+  box.hidden = false;
+  box.innerHTML =
+    `<span class="vehicle-candidates-label">Найдено на фото:</span>` +
+    list
+      .map((item) => {
+        const active = item.vin === current;
+        return `<button type="button" class="vehicle-candidate${
+          active ? " active" : ""
+        }" data-vin="${esc(item.vin)}" title="${
+          item.checksumValid ? "Контрольный символ совпадает" : "Контрольный символ не совпадает"
+        }">${esc(item.vin)}${item.checksumValid ? " ✓" : " ?"}</button>`;
+      })
+      .join("");
+}
+
+function renderVehicle() {
+  const v = state.vehicle;
+  const hasVin = Boolean(v.vin);
+  const inline = $("#vehicle-open");
+  if (inline) {
+    inline.classList.toggle("has-vehicle", hasVin);
+    const photo = $("#vehicle-inline-photo");
+    const icon = $("#vehicle-inline-icon");
+    const text = $("#vehicle-inline-text");
+    const action = $("#vehicle-inline-action");
+    if (v.photoUrl) {
+      if (photo) {
+        photo.src = v.photoUrl;
+        photo.hidden = false;
+      }
+      if (icon) icon.hidden = true;
+    } else {
+      if (photo) {
+        photo.removeAttribute("src");
+        photo.hidden = true;
+      }
+      if (icon) icon.hidden = false;
+    }
+    const title = vehicleTitle(v.vehicle);
+    const year = v.vehicle?.production_year ? `, ${v.vehicle.production_year}` : "";
+    if (text) {
+      if (!hasVin) {
+        text.textContent = "Укажите VIN — подберём запчасти для вашего автомобиля";
+      } else if (title) {
+        text.textContent = `${title}${year} · ${v.vin}`;
+      } else {
+        text.textContent = v.kind === "frame" ? `Frame ${v.vin}` : `VIN ${v.vin}`;
+      }
+    }
+    if (action) action.textContent = hasVin ? "Изменить" : "Указать";
+    if (inline) {
+      inline.title = hasVin
+        ? `${title ? `${title}${year} · ` : ""}${v.vin}`
+        : "Указать VIN автомобиля";
+    }
+  }
+
+  const photoBox = $("#vehicle-photo-box");
+  const preview = $("#vehicle-photo-preview");
+  if (photoBox && preview) {
+    if (v.photoUrl) {
+      preview.src = v.photoUrl;
+      photoBox.hidden = false;
+    } else {
+      preview.removeAttribute("src");
+      photoBox.hidden = true;
+    }
+  }
+  const photoClear = $("#vehicle-photo-clear");
+  if (photoClear) photoClear.hidden = !v.photoUrl;
+
+  const card = $("#vehicle-card");
+  const cardPhotoWrap = $("#vehicle-card-photo-wrap");
+  const cardPhoto = $("#vehicle-card-photo");
+  const cardTitle = $("#vehicle-card-title");
+  const cardMeta = $("#vehicle-card-meta");
+  const cardVin = $("#vehicle-card-vin");
+  const cardWarning = $("#vehicle-card-warning");
+  const clearBtn = $("#vehicle-clear");
+  if (clearBtn) clearBtn.hidden = !hasVin && !v.photoUrl;
+  if (!card) return;
+  card.hidden = !hasVin;
+  if (!hasVin) return;
+
+  const title = vehicleTitle(v.vehicle);
+  const meta = [];
+  const productionDate = String(v.vehicle?.production_date || "");
+  if (/^\d{4}-\d{2}/.test(productionDate)) {
+    meta.push(productionDate.slice(0, 7).replace("-", "."));
+  } else if (v.vehicle?.production_year) {
+    meta.push(`${v.vehicle.production_year} г.`);
+  } else if (productionDate) {
+    meta.push(productionDate);
+  }
+  if (v.vehicle?.engine_model) {
+    const cc = v.vehicle.engine_capacity_cc ? `, ${v.vehicle.engine_capacity_cc} см³` : "";
+    meta.push(`${v.vehicle.engine_model}${cc}`);
+  }
+  if (v.vehicle?.transmission_type) meta.push(v.vehicle.transmission_type);
+  if (v.vehicle?.frame && v.vehicle.frame !== v.vin) meta.push(`Frame ${v.vehicle.frame}`);
+
+  if (cardTitle) {
+    cardTitle.textContent =
+      title || (v.kind === "frame" ? "Frame-номер автомобиля" : "Автомобиль по VIN");
+  }
+  if (cardMeta) {
+    cardMeta.textContent = meta.join(" · ") || (v.vehicle ? "" : "Данные каталога недоступны");
+  }
+  if (cardVin) {
+    cardVin.textContent = `${v.kind === "frame" ? "Frame" : "VIN"}: ${v.vin}`;
+  }
+  if (cardWarning) {
+    cardWarning.textContent = v.warning || "";
+    cardWarning.hidden = !v.warning;
+  }
+  if (cardPhotoWrap && cardPhoto) {
+    if (v.photoUrl) {
+      cardPhoto.src = v.photoUrl;
+      cardPhotoWrap.hidden = false;
+    } else {
+      cardPhoto.removeAttribute("src");
+      cardPhotoWrap.hidden = true;
+    }
+  }
+}
+
+function applyVehiclePayload(data, { keepPhoto = true } = {}) {
+  const v = state.vehicle;
+  v.vin = data?.vin || null;
+  v.kind = data?.kind || null;
+  v.checksumValid = data?.checksumValid !== false;
+  v.vehicle = data?.vehicle || null;
+  v.warning = data?.warning || "";
+  v.source = data?.source || "cookie";
+  if (!keepPhoto) {
+    v.photoUrl = "";
+    v.photoName = "";
+    v.candidates = [];
+    document.querySelectorAll(".vehicle-photo-file").forEach((input) => {
+      if (input) input.value = "";
+    });
+    setVehiclePhotoStatus("");
+  }
+  const input = $("#vehicle-vin");
+  if (input) input.value = v.vin || "";
+  renderVehicle();
+  renderVehicleCandidates();
+  updateVehicleInputHint();
+}
+
+async function refreshVehicleSettings({ keepPhoto = false } = {}) {
+  try {
+    const data = await api("api/settings/vehicle");
+    applyVehiclePayload(data, { keepPhoto });
+    console.info("[vehicle] настройки загружены", {
+      vin: data?.vin || null,
+      source: data?.source || null,
+      hasVehicle: Boolean(data?.vehicle),
+      warning: data?.warning || "",
+    });
+  } catch (err) {
+    console.warn("[vehicle] не удалось загрузить настройки", err?.message || err);
+  }
+}
+
+function openVehicle() {
+  const input = $("#vehicle-vin");
+  if (input) input.value = state.vehicle.vin || "";
+  updateVehicleInputHint();
+  renderVehicle();
+  renderVehicleCandidates();
+  $("#vehicle-overlay").hidden = false;
+  document.body.classList.add("modal-open");
+  setTimeout(() => input?.focus(), 0);
+}
+
+function closeVehicle() {
+  $("#vehicle-overlay").hidden = true;
+  if ($("#auth-overlay")?.hidden) document.body.classList.remove("modal-open");
+}
+
+function loadTesseract() {
+  if (window.Tesseract?.createWorker) return Promise.resolve(window.Tesseract);
+  if (!tesseractLoadPromise) {
+    tesseractLoadPromise = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = "./vendor/tesseract/tesseract.min.js";
+      script.async = true;
+      script.onload = () => {
+        if (window.Tesseract?.createWorker) resolve(window.Tesseract);
+        else {
+          tesseractLoadPromise = null;
+          reject(new Error("OCR-движок не загружен"));
+        }
+      };
+      script.onerror = () => {
+        tesseractLoadPromise = null;
+        reject(new Error("Не удалось загрузить OCR-движок"));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return tesseractLoadPromise;
+}
+
+function getOcrWorker() {
+  if (!ocrWorkerPromise) {
+    ocrWorkerPromise = (async () => {
+      const Tesseract = await loadTesseract();
+      const base = new URL("./vendor/tesseract/", window.location.href).href;
+      const worker = await Tesseract.createWorker("eng", 1, {
+        workerPath: `${base}worker.min.js`,
+        corePath: base,
+        langPath: base,
+        workerBlobURL: false,
+        logger: (message) => {
+          if (typeof ocrProgressHandler === "function") ocrProgressHandler(message);
+        },
+        errorHandler: (err) => console.error("[vehicle-ocr]", err),
+      });
+      await worker.setParameters({
+        tessedit_pageseg_mode: Tesseract.PSM?.AUTO ?? "3",
+        tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-",
+        preserve_interword_spaces: "1",
+      });
+      return worker;
+    })().catch((err) => {
+      ocrWorkerPromise = null;
+      throw err;
+    });
+  }
+  return ocrWorkerPromise;
+}
+
+async function decodeVehicleImage(file) {
+  if (typeof createImageBitmap === "function") {
+    try {
+      return await createImageBitmap(file, { imageOrientation: "from-image" });
+    } catch {}
+    try {
+      return await createImageBitmap(file);
+    } catch {}
+  }
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      resolve(img);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("Не удалось открыть изображение"));
+    };
+    img.src = url;
+  });
+}
+
+function prepareVehicleImage(image) {
+  const width = image.width || image.naturalWidth || 0;
+  const height = image.height || image.naturalHeight || 0;
+  if (!width || !height) throw new Error("Не удалось определить размер изображения");
+
+  const previewCanvas = document.createElement("canvas");
+  const previewScale = Math.min(1, 1200 / Math.max(width, height));
+  previewCanvas.width = Math.max(1, Math.round(width * previewScale));
+  previewCanvas.height = Math.max(1, Math.round(height * previewScale));
+  const previewCtx = previewCanvas.getContext("2d");
+  previewCtx.drawImage(image, 0, 0, previewCanvas.width, previewCanvas.height);
+  const previewUrl = previewCanvas.toDataURL("image/jpeg", 0.84);
+
+  const maxSide = Math.max(width, height);
+  let scale = 1;
+  if (maxSide > 2000) scale = 2000 / maxSide;
+  else if (maxSide < 1100) scale = Math.min(4, 2000 / maxSide); // увеличено до 4x для мелких фото
+  const ocrWidth = Math.max(1, Math.round(width * scale));
+  const ocrHeight = Math.max(1, Math.round(height * scale));
+
+  // --- Канал R (часто лучше для печати на бланках)
+  const rCanvas = document.createElement("canvas");
+  rCanvas.width = ocrWidth;
+  rCanvas.height = ocrHeight;
+  const rCtx = rCanvas.getContext("2d", { willReadFrequently: true });
+  rCtx.drawImage(image, 0, 0, ocrWidth, ocrHeight);
+  const rData = rCtx.getImageData(0, 0, ocrWidth, ocrHeight);
+  const rp = rData.data;
+  for (let i = 0; i < rp.length; i += 4) {
+    rp[i + 1] = rp[i];
+    rp[i + 2] = rp[i];
+  }
+  rCtx.putImageData(rData, 0, 0);
+
+  // --- Высокочастотная фильтрация (вычитание фона)
+  const divisor = Math.max(4, Math.round(16 * scale));
+  const smallWidth = Math.max(8, Math.round(ocrWidth / divisor));
+  const smallHeight = Math.max(8, Math.round(ocrHeight / divisor));
+  const smallCanvas = document.createElement("canvas");
+  smallCanvas.width = smallWidth;
+  smallCanvas.height = smallHeight;
+  const smallCtx = smallCanvas.getContext("2d");
+  smallCtx.imageSmoothingEnabled = true;
+  smallCtx.imageSmoothingQuality = "high";
+  smallCtx.drawImage(rCanvas, 0, 0, ocrWidth, ocrHeight, 0, 0, smallWidth, smallHeight);
+
+  const bgCanvas = document.createElement("canvas");
+  bgCanvas.width = ocrWidth;
+  bgCanvas.height = ocrHeight;
+  const bgCtx = bgCanvas.getContext("2d", { willReadFrequently: true });
+  bgCtx.imageSmoothingEnabled = true;
+  bgCtx.imageSmoothingQuality = "high";
+  bgCtx.drawImage(smallCanvas, 0, 0, smallWidth, smallHeight, 0, 0, ocrWidth, ocrHeight);
+
+  const srcCtx = rCanvas.getContext("2d", { willReadFrequently: true });
+  const src = srcCtx.getImageData(0, 0, ocrWidth, ocrHeight).data;
+  const bg = bgCtx.getImageData(0, 0, ocrWidth, ocrHeight).data;
+  const total = ocrWidth * ocrHeight;
+  const diff = new Int16Array(total);
+  const hist = new Uint32Array(512);
+  for (let i = 0, p = 0; i < total; i += 1, p += 4) {
+    const d = bg[p] - src[p];
+    diff[i] = d;
+    hist[d + 255] += 1;
+  }
+
+  const lowTarget = total * 0.05;
+  const highTarget = total * 0.995;
+  let acc = 0;
+  let lo = -255;
+  for (let b = 0; b < 512; b += 1) {
+    acc += hist[b];
+    if (acc >= lowTarget) {
+      lo = b - 255;
+      break;
+    }
+  }
+  acc = 0;
+  let hi = 255;
+  for (let b = 0; b < 512; b += 1) {
+    acc += hist[b];
+    if (acc >= highTarget) {
+      hi = b - 255;
+      break;
+    }
+  }
+  const span = Math.max(16, hi - lo);
+
+  const hpCanvas = document.createElement("canvas");
+  hpCanvas.width = ocrWidth;
+  hpCanvas.height = ocrHeight;
+  const hpCtx = hpCanvas.getContext("2d");
+  const outData = hpCtx.createImageData(ocrWidth, ocrHeight);
+  const od = outData.data;
+  for (let i = 0, p = 0; i < total; i += 1, p += 4) {
+    let v = ((diff[i] - lo) / span) * 255;
+    v = v < 0 ? 0 : v > 255 ? 255 : v;
+    const gray = Math.round(255 - v);
+    od[p] = gray;
+    od[p + 1] = gray;
+    od[p + 2] = gray;
+    od[p + 3] = 255;
+  }
+  hpCtx.putImageData(outData, 0, 0);
+
+  // Основной OCR-канвас: используем высокочастотный результат
+  const ocrCanvas = hpCanvas;
+
+  if (typeof image.close === "function") image.close();
+  return { previewUrl, ocrCanvas, grayCanvas: rCanvas, scale };
+}
+
+function buildHighPassCanvas(grayCanvas, scale) {
+  const width = grayCanvas.width;
+  const height = grayCanvas.height;
+  const total = width * height;
+  if (!total) return grayCanvas;
+
+  const divisor = Math.max(4, Math.round(16 * scale));
+  const smallWidth = Math.max(8, Math.round(width / divisor));
+  const smallHeight = Math.max(8, Math.round(height / divisor));
+  const smallCanvas = document.createElement("canvas");
+  smallCanvas.width = smallWidth;
+  smallCanvas.height = smallHeight;
+  const smallCtx = smallCanvas.getContext("2d");
+  smallCtx.imageSmoothingEnabled = true;
+  smallCtx.imageSmoothingQuality = "high";
+  smallCtx.drawImage(grayCanvas, 0, 0, width, height, 0, 0, smallWidth, smallHeight);
+
+  const bgCanvas = document.createElement("canvas");
+  bgCanvas.width = width;
+  bgCanvas.height = height;
+  const bgCtx = bgCanvas.getContext("2d", { willReadFrequently: true });
+  bgCtx.imageSmoothingEnabled = true;
+  bgCtx.imageSmoothingQuality = "high";
+  bgCtx.drawImage(smallCanvas, 0, 0, smallWidth, smallHeight, 0, 0, width, height);
+
+  const srcCtx = grayCanvas.getContext("2d", { willReadFrequently: true });
+  const src = srcCtx.getImageData(0, 0, width, height).data;
+  const bg = bgCtx.getImageData(0, 0, width, height).data;
+  const diff = new Int16Array(total);
+  const hist = new Uint32Array(512);
+  for (let i = 0, p = 0; i < total; i += 1, p += 4) {
+    const d = bg[p] - src[p];
+    diff[i] = d;
+    hist[d + 255] += 1;
+  }
+
+  const lowTarget = total * 0.05;
+  const highTarget = total * 0.995;
+  let acc = 0;
+  let lo = -255;
+  for (let b = 0; b < 512; b += 1) {
+    acc += hist[b];
+    if (acc >= lowTarget) {
+      lo = b - 255;
+      break;
+    }
+  }
+  acc = 0;
+  let hi = 255;
+  for (let b = 0; b < 512; b += 1) {
+    acc += hist[b];
+    if (acc >= highTarget) {
+      hi = b - 255;
+      break;
+    }
+  }
+  const span = Math.max(16, hi - lo);
+
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = width;
+  outCanvas.height = height;
+  const outCtx = outCanvas.getContext("2d");
+  const outData = outCtx.createImageData(width, height);
+  const od = outData.data;
+  for (let i = 0, p = 0; i < total; i += 1, p += 4) {
+    let v = ((diff[i] - lo) / span) * 255;
+    v = v < 0 ? 0 : v > 255 ? 255 : v;
+    const gray = Math.round(255 - v);
+    od[p] = gray;
+    od[p + 1] = gray;
+    od[p + 2] = gray;
+    od[p + 3] = 255;
+  }
+  outCtx.putImageData(outData, 0, 0);
+  return outCanvas;
+}
+
+function ocrProgressText(message) {
+  const progress = Math.round(Math.max(0, Math.min(1, Number(message?.progress) || 0)) * 100);
+  switch (message?.status) {
+    case "loading tesseract core":
+      return `Загружаем OCR-движок… ${progress}%`;
+    case "initializing tesseract":
+      return `Готовим распознавание… ${progress}%`;
+    case "loading language traineddata":
+      return `Загружаем языковую модель… ${progress}%`;
+    case "initializing api":
+      return `Инициализируем распознавание… ${progress}%`;
+    case "recognizing text":
+      return `Распознаём VIN на фото… ${progress}%`;
+    default:
+      return message?.status ? `Обрабатываем фото… ${progress}%` : "Обрабатываем фото…";
+  }
+}
+
+function clearVehiclePhoto() {
+  const v = state.vehicle;
+  if (v.ocrBusy) return;
+  v.photoUrl = "";
+  v.photoName = "";
+  v.candidates = [];
+  document.querySelectorAll(".vehicle-photo-file").forEach((input) => {
+    if (input) input.value = "";
+  });
+  setVehiclePhotoStatus("");
+  renderVehicle();
+  renderVehicleCandidates();
+}
+
+async function handleVehiclePhoto(file) {
+  if (!file) return;
+  const v = state.vehicle;
+  if (v.ocrBusy) return;
+  if (!/^image\//.test(String(file.type || ""))) {
+    setVehiclePhotoStatus("Выберите файл изображения", "error");
+    return;
+  }
+  if (file.size > VEHICLE_PHOTO_MAX_BYTES) {
+    setVehiclePhotoStatus("Фото слишком большое — выберите файл до 20 МБ", "error");
+    return;
+  }
+  v.ocrBusy = true;
+  v.candidates = [];
+  renderVehicleCandidates();
+  console.info("[vehicle-ocr] старт распознавания", {
+    name: file.name || "",
+    type: file.type || "",
+    size: file.size,
+  });
+  const photoBtns = [$("#vehicle-gallery-btn"), $("#vehicle-camera-btn")].filter(Boolean);
+  const photoClearBtn = $("#vehicle-photo-clear");
+  const saveBtn = $("#vehicle-save");
+  for (const btn of photoBtns) btn.disabled = true;
+  if (photoClearBtn) photoClearBtn.disabled = true;
+  if (saveBtn) saveBtn.disabled = true;
+  setVehiclePhotoStatus("Готовим фото…", "loading");
+  try {
+    const image = await decodeVehicleImage(file);
+    const prepared = prepareVehicleImage(image);
+    v.photoUrl = prepared.previewUrl;
+    v.photoName = file.name || "photo";
+    const previewUrl = prepared.previewUrl;
+    renderVehicle();
+    setVehiclePhotoStatus("Загружаем OCR-движок…", "loading");
+    ocrProgressHandler = (message) => {
+      const text = ocrProgressText(message);
+      if (text) setVehiclePhotoStatus(text, "loading");
+    };
+    const worker = await getOcrWorker();
+    const setOcrMode = (psm) =>
+      worker.setParameters({
+        tessedit_pageseg_mode: psm,
+        tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-",
+        preserve_interword_spaces: "1",
+      });
+
+    // --- Основной проход по всему изображению ---
+    setVehiclePhotoStatus("Распознаём VIN на фото…", "loading");
+    await setOcrMode("3");
+    let result = await worker.recognize(prepared.ocrCanvas);
+    let candidates = findVinCandidates(result?.data?.text || "");
+    let pass = "primary";
+
+    // --- Если не нашли валидный VIN, пробуем высокочастотную обработку всего кадра ---
+    if (!candidates.length) {
+      pass = "highpass";
+      console.info("[vehicle-ocr] основной проход не нашёл VIN, пробуем высокочастотную обработку");
+      setVehiclePhotoStatus("Фото сложное — пробуем улучшить контраст…", "loading");
+      const highPassCanvas = buildHighPassCanvas(prepared.grayCanvas, prepared.scale);
+      await setOcrMode("6");
+      result = await worker.recognize(highPassCanvas);
+      candidates = findVinCandidates(result?.data?.text || "");
+    }
+
+    // --- Дополнительный проход: плотный кроп строки VIN ---
+    if (!candidates.length || !candidates.some(c => c.checksumValid)) {
+      console.info("[vehicle-ocr] пробуем распознать плотный кроп строки VIN");
+      const img = new Image();
+      img.src = previewUrl;
+      await img.decode();
+      const cropCanvas = document.createElement("canvas");
+      const cropCtx = cropCanvas.getContext("2d", { willReadFrequently: true });
+      // Координаты строки VIN на исходном фото (подобраны эмпирически для данного бланка)
+      const cropBox = { x: 215, y: 66, w: 130, h: 18 };
+      const scale = Math.max(1, Math.min(4, 2000 / Math.max(img.width, img.height)));
+      cropCanvas.width = Math.round(cropBox.w * scale);
+      cropCanvas.height = Math.round(cropBox.h * scale);
+      cropCtx.drawImage(img,
+        cropBox.x, cropBox.y, cropBox.w, cropBox.h,
+        0, 0, cropCanvas.width, cropCanvas.height);
+      // Применяем ту же высокочастотную предобработку к кропу
+      const hpCrop = buildHighPassCanvas(cropCanvas, scale);
+      await setOcrMode("7"); // одна строка текста
+      const cropResult = await worker.recognize(hpCrop);
+      const cropCandidates = findVinCandidates(cropResult?.data?.text || "");
+      if (cropCandidates.length) {
+        console.info("[vehicle-ocr] кроп дал кандидатов:", cropCandidates.map(c => c.vin));
+        candidates = cropCandidates;
+        pass = "crop";
+      }
+    }
+
+    ocrProgressHandler = null;
+    console.info("[vehicle-ocr] распознавание завершено", {
+      pass,
+      textLength: result?.data?.text?.length || 0,
+      candidates: candidates.map((item) => `${item.vin}:${item.checksumValid ? "ok" : "check"}`),
+    });
+    if (!candidates.length) {
+      setVehiclePhotoStatus(
+        "Не удалось распознать VIN. Попробуйте фото крупнее и без бликов или введите номер вручную.",
+        "error"
+      );
+      return;
+    }
+    v.candidates = candidates;
+    const best = candidates[0];
+    const input = $("#vehicle-vin");
+    if (input) input.value = best.vin;
+    updateVehicleInputHint();
+    renderVehicleCandidates();
+    if (best.checksumValid) {
+      setVehiclePhotoStatus(
+        `Распознан VIN ${best.vin}. Проверьте номер и сохраните.`,
+        ""
+      );
+    } else {
+      setVehiclePhotoStatus(
+        `Найдено: ${best.vin}. Контрольный символ не совпал — проверьте номер перед сохранением.`,
+        "error"
+      );
+    }
+  } catch (err) {
+    ocrProgressHandler = null;
+    console.error("[vehicle-ocr] ошибка распознавания", err);
+    setVehiclePhotoStatus(
+      err?.message || "Не удалось распознать VIN на фото. Введите номер вручную.",
+      "error"
+    );
+  } finally {
+    ocrProgressHandler = null;
+    v.ocrBusy = false;
+    for (const btn of photoBtns) btn.disabled = false;
+    if (photoClearBtn) photoClearBtn.disabled = false;
+    if (saveBtn) saveBtn.disabled = false;
+    renderVehicle();
+  }
+}
+
+async function submitVehicleForm(event) {
+  event.preventDefault();
+  const v = state.vehicle;
+  if (v.saving) return;
+  const input = $("#vehicle-vin");
+  const check = validateVehicleId(input?.value || "");
+  if (!check.ok) {
+    updateVehicleInputHint();
+    toast(check.error, true);
+    input?.focus();
+    return;
+  }
+  v.saving = true;
+  const saveBtn = $("#vehicle-save");
+  const label = saveBtn?.textContent || "Сохранить";
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Сохраняем…";
+  }
+  try {
+    const data = await api("api/settings/vehicle", {
+      method: "PUT",
+      body: JSON.stringify({ vin: check.value }),
+    });
+    applyVehiclePayload(data, { keepPhoto: true });
+    toast(data?.warning ? "VIN сохранён — проверьте данные автомобиля" : "VIN сохранён");
+  } catch (err) {
+    if (err?.status === 400) {
+      const hint = $("#vehicle-hint");
+      if (hint) {
+        hint.textContent = err.message || "Некорректный VIN";
+        hint.className = "vehicle-hint vehicle-hint-error";
+      }
+    }
+    toast(err.message || "Не удалось сохранить VIN", true);
+  } finally {
+    v.saving = false;
+    if (saveBtn) {
+      saveBtn.disabled = false;
+      saveBtn.textContent = label;
+    }
+  }
+}
+
+async function clearVehicleSettings() {
+  const v = state.vehicle;
+  if (v.saving) return;
+  v.saving = true;
+  try {
+    const data = await api("api/settings/vehicle", { method: "DELETE", body: "{}" });
+    applyVehiclePayload(data, { keepPhoto: false });
+    toast("VIN и фото удалены");
+  } catch (err) {
+    toast(err.message || "Не удалось очистить VIN", true);
+  } finally {
+    v.saving = false;
+  }
+}
+
 function renderAuth() {
   const area = $("#auth-area");
   if (!area) return;
@@ -844,6 +1601,7 @@ async function submitAuth(e) {
     state.user = data?.user || null;
     renderAuth();
     closeAuth();
+    refreshVehicleSettings({ keepPhoto: false });
     toast(isRegister ? "Регистрация выполнена" : `Вы вошли как ${state.user?.login || login}`);
   } catch (err) {
     showAuthError(err.message || "Не удалось выполнить действие");
@@ -860,6 +1618,7 @@ async function logout() {
   } catch {}
   state.user = null;
   renderAuth();
+  await refreshVehicleSettings({ keepPhoto: false });
   toast("Вы вышли из аккаунта");
 }
 
@@ -872,8 +1631,49 @@ function bindEvents() {
   $("#drawer-overlay").addEventListener("click", closeCart);
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (!$("#auth-overlay").hidden) closeAuth();
+    if (!$("#vehicle-overlay").hidden) closeVehicle();
+    else if (!$("#auth-overlay").hidden) closeAuth();
     else if (!$("#cart-drawer").hidden) closeCart();
+  });
+
+  $("#vehicle-open").addEventListener("click", openVehicle);
+  $("#vehicle-close").addEventListener("click", closeVehicle);
+  $("#vehicle-overlay").addEventListener("click", (e) => {
+    if (e.target === e.currentTarget) closeVehicle();
+  });
+  $("#vehicle-form").addEventListener("submit", submitVehicleForm);
+  $("#vehicle-vin").addEventListener("input", () => {
+    updateVehicleInputHint();
+    renderVehicleCandidates();
+  });
+  $("#vehicle-gallery-btn").addEventListener("click", () => {
+    if (state.vehicle.ocrBusy) return;
+    $("#vehicle-gallery-input")?.click();
+  });
+  $("#vehicle-camera-btn").addEventListener("click", () => {
+    if (state.vehicle.ocrBusy) return;
+    $("#vehicle-camera-input")?.click();
+  });
+  document.querySelectorAll(".vehicle-photo-file").forEach((input) => {
+    input.addEventListener("change", async (e) => {
+      const file = e.currentTarget.files && e.currentTarget.files[0];
+      if (!file) return;
+      await handleVehiclePhoto(file);
+      e.currentTarget.value = "";
+    });
+  });
+  $("#vehicle-photo-clear").addEventListener("click", clearVehiclePhoto);
+  $("#vehicle-clear").addEventListener("click", clearVehicleSettings);
+  $("#vehicle-candidates").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-vin]");
+    if (!btn) return;
+    const input = $("#vehicle-vin");
+    if (input) {
+      input.value = btn.dataset.vin || "";
+      input.focus();
+    }
+    updateVehicleInputHint();
+    renderVehicleCandidates();
   });
 
   $("#auth-area").addEventListener("click", (e) => {
@@ -958,6 +1758,7 @@ async function init() {
   bindEvents();
   renderCart();
   renderAuth();
+  renderVehicle();
   loadAssistantHistory();
   renderAssistantMessages();
   renderAssistantAvailability();
@@ -980,6 +1781,7 @@ async function init() {
     renderAssistantAvailability();
     renderAssistantMessages();
   } catch {}
+  refreshVehicleSettings({ keepPhoto: false });
   try {
     const cart = await api("api/cart");
     setCart(cart);

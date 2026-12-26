@@ -18,6 +18,11 @@ import {
   normalizeImagePath,
   productImageUrl,
 } from "./lib/product.js";
+import {
+  normalizeVin,
+  validateVehicleId,
+  vinKey,
+} from "./public/vin.js";
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
@@ -35,6 +40,8 @@ const HOST = process.env.HOST || "0.0.0.0";
 const DATA_DIR = process.env.DATA_DIR || join(ROOT, "data");
 const CART_COOKIE = "st_cid";
 const AUTH_COOKIE = "st_sid";
+const VEHICLE_COOKIE = "st_vin";
+const VEHICLE_COOKIE_TTL_SEC = 365 * 24 * 60 * 60;
 const CART_TTL_MS = config.server.cartTtlDays * 24 * 60 * 60 * 1000;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const SEARCH_TTL_MS = 2 * 60 * 1000;
@@ -64,6 +71,8 @@ const MIME = {
   ".ico": "image/x-icon",
   ".woff2": "font/woff2",
   ".txt": "text/plain; charset=utf-8",
+  ".gz": "application/gzip",
+  ".wasm": "application/wasm",
 };
 
 class ClientError extends Error {
@@ -407,6 +416,17 @@ function setAuthCookie(req, res, token, maxAgeSec) {
   appendSetCookie(res, buildCookie(req, AUTH_COOKIE, token, maxAgeSec));
 }
 
+function setVehicleCookie(req, res, vin, maxAgeSec = VEHICLE_COOKIE_TTL_SEC) {
+  appendSetCookie(
+    res,
+    buildCookie(req, VEHICLE_COOKIE, encodeURIComponent(vin || ""), maxAgeSec)
+  );
+}
+
+function clearVehicleCookie(req, res) {
+  setVehicleCookie(req, res, "", 0);
+}
+
 function hashPassword(password, salt) {
   return scryptSync(password, salt, 64).toString("hex");
 }
@@ -477,6 +497,135 @@ function publicUser(user) {
     id: user.id,
     login: user.login,
     createdAt: user.createdAt,
+  };
+}
+
+function userVehicleId(user) {
+  const check = validateVehicleId(user?.settings?.vin);
+  return check.ok ? check.value : "";
+}
+
+function guestVehicleId(req) {
+  const raw = parseCookies(req.headers.cookie)[VEHICLE_COOKIE];
+  const check = validateVehicleId(raw);
+  return check.ok ? check.value : "";
+}
+
+function storedVehicleVin(req) {
+  const current = getSession(req);
+  if (current) return userVehicleId(current.user);
+  return guestVehicleId(req);
+}
+
+function migrateGuestVehicle(req, res, user) {
+  const guest = guestVehicleId(req);
+  if (guest && !userVehicleId(user)) {
+    user.settings = {
+      ...(user.settings && typeof user.settings === "object" ? user.settings : {}),
+      vin: guest,
+      updatedAt: new Date().toISOString(),
+    };
+    store.touch();
+  }
+  clearVehicleCookie(req, res);
+}
+
+function saveUserVehicle(user, vin) {
+  user.settings = {
+    ...(user.settings && typeof user.settings === "object" ? user.settings : {}),
+    vin,
+    updatedAt: new Date().toISOString(),
+  };
+  store.touch();
+}
+
+function removeUserVehicle(user) {
+  if (!user?.settings || typeof user.settings !== "object" || !user.settings.vin) return;
+  delete user.settings.vin;
+  user.settings.updatedAt = new Date().toISOString();
+  store.touch();
+}
+
+function publicVehicle(vehicle) {
+  if (!vehicle || typeof vehicle !== "object") return null;
+  const params = vehicle.parameters && typeof vehicle.parameters === "object"
+    ? vehicle.parameters
+    : {};
+  return {
+    vin: vehicle.vin || null,
+    frame: vehicle.frame || null,
+    vendor: cleanText(vehicle.vendor, 60),
+    model: cleanText(vehicle.model, 120),
+    production_year: Number.isFinite(Number(vehicle.production_year))
+      ? Number(vehicle.production_year)
+      : null,
+    engine_model: cleanText(params.engine_model, 80),
+    engine_capacity_cc: Number.isFinite(Number(params.engine_capacity_cc))
+      ? Number(params.engine_capacity_cc)
+      : null,
+    production_date: cleanText(params.production_date, 40),
+    transmission_type: cleanText(params.transmission_type, 60),
+  };
+}
+
+async function resolveVehicleByVin(vin) {
+  if (!tadamClient) {
+    return { vehicle: null, warning: config.tadam.reason || "Каталог не настроен" };
+  }
+  const lookup = tadamOpenVehicleByVin(vin, { create: false })
+    .then((vehicle) => ({ vehicle: publicVehicle(vehicle), warning: "" }))
+    .catch((err) => {
+      if (err instanceof TadamError) {
+        if (err.code === "NOT_FOUND") {
+          return { vehicle: null, warning: "Автомобиль с таким VIN не найден в каталоге" };
+        }
+        if (err.code === "BAD_VIN") {
+          return { vehicle: null, warning: "Не удалось проверить VIN в каталоге" };
+        }
+        if (err.code !== "CONFIG") {
+          console.error("[vehicle]", err.code, err.message);
+        }
+        return { vehicle: null, warning: "Каталог временно недоступен — VIN сохранён" };
+      }
+      console.error("[vehicle]", err);
+      return { vehicle: null, warning: "Не удалось загрузить данные автомобиля" };
+    });
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(
+      () => resolve({ vehicle: null, warning: "Каталог не ответил вовремя — VIN сохранён" }),
+      12000
+    );
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([lookup, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function vehiclePayload(vin, source) {
+  const check = validateVehicleId(vin);
+  if (!check.ok) {
+    return {
+      vin: null,
+      kind: null,
+      checksumValid: true,
+      vehicle: null,
+      warning: "",
+      source,
+    };
+  }
+  const resolved = await resolveVehicleByVin(check.value);
+  const warnings = [check.warning, resolved.warning].filter(Boolean);
+  return {
+    vin: check.value,
+    kind: check.kind,
+    checksumValid: check.checksumValid,
+    vehicle: resolved.vehicle,
+    warning: warnings.join(". "),
+    source,
   };
 }
 
@@ -745,14 +894,6 @@ async function getCarArticles(vehicleId, productId, { offset = 0, limit = 60 } =
 const tadamVehicleCache = new Map();
 const tadamOrderInfoCache = new Map();
 const tadamTreeCache = new Map();
-
-function normalizeVin(value) {
-  return cleanText(value, 40).replace(/\s+/g, "").toUpperCase();
-}
-
-function vinKey(value) {
-  return normalizeVin(value).replace(/[^A-Z0-9]/g, "");
-}
 
 function cachedEntry(map, key) {
   const entry = map.get(key);
@@ -1368,6 +1509,7 @@ async function handleAPI(req, res, url) {
       store.touch();
       const token = createSession(user);
       setAuthCookie(req, res, token, Math.floor(SESSION_TTL_MS / 1000));
+      migrateGuestVehicle(req, res, user);
       return sendJSON(res, 201, { user: publicUser(user) });
     }
 
@@ -1384,6 +1526,7 @@ async function handleAPI(req, res, url) {
       }
       const token = createSession(user);
       setAuthCookie(req, res, token, Math.floor(SESSION_TTL_MS / 1000));
+      migrateGuestVehicle(req, res, user);
       return sendJSON(res, 200, { user: publicUser(user) });
     }
 
@@ -1397,7 +1540,47 @@ async function handleAPI(req, res, url) {
         }
       }
       setAuthCookie(req, res, "", 0);
+      clearVehicleCookie(req, res);
       return sendJSON(res, 200, { ok: true });
+    }
+
+    if (path === "/api/settings/vehicle" && method === "GET") {
+      const current = getSession(req);
+      const source = current ? "account" : "cookie";
+      const vin = current ? userVehicleId(current.user) : guestVehicleId(req);
+      return sendJSON(res, 200, await vehiclePayload(vin, source));
+    }
+
+    if (path === "/api/settings/vehicle" && method === "PUT") {
+      const body = await readJson(req, 4 * 1024);
+      const check = validateVehicleId(body.vin);
+      if (!check.ok) return sendError(res, 400, check.error, "BAD_VIN");
+      const current = getSession(req);
+      if (current) {
+        saveUserVehicle(current.user, check.value);
+        clearVehicleCookie(req, res);
+      } else {
+        setVehicleCookie(req, res, check.value, VEHICLE_COOKIE_TTL_SEC);
+      }
+      return sendJSON(
+        res,
+        200,
+        await vehiclePayload(check.value, current ? "account" : "cookie")
+      );
+    }
+
+    if (path === "/api/settings/vehicle" && method === "DELETE") {
+      const current = getSession(req);
+      if (current) removeUserVehicle(current.user);
+      clearVehicleCookie(req, res);
+      return sendJSON(res, 200, {
+        vin: null,
+        kind: null,
+        checksumValid: true,
+        vehicle: null,
+        warning: "",
+        source: current ? "account" : "cookie",
+      });
     }
 
     if (path === "/api/assistant/stream" && method === "POST") {
@@ -1419,6 +1602,7 @@ async function handleAPI(req, res, url) {
       const onClose = () => controller.abort();
       req.on("close", onClose);
       res.on("close", onClose);
+      const vehicleContext = storedVehicleVin(req);
 
       let headersSent = false;
       let heartbeat = null;
@@ -1466,7 +1650,10 @@ async function handleAPI(req, res, url) {
       let aborted = false;
 
       try {
-        for await (const item of assistant.chatStream(history, { signal: controller.signal })) {
+        for await (const item of assistant.chatStream(history, {
+          signal: controller.signal,
+          vehicleContext,
+        })) {
           if (controller.signal.aborted) {
             aborted = true;
             break;
@@ -1713,7 +1900,7 @@ const server = http.createServer(async (req, res) => {
   res.setHeader("x-frame-options", "DENY");
   res.setHeader(
     "content-security-policy",
-    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
   );
 
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
