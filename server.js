@@ -2,10 +2,11 @@ import http from "node:http";
 import { readFile } from "node:fs/promises";
 import { dirname, extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
 import { createStore } from "./lib/store.js";
 import { ShopClient, ShopError } from "./lib/shop.js";
 import { fetchShopImage } from "./lib/shop-image.js";
+import { TadamClient, TadamError } from "./lib/tadam.js";
 import { loadConfig } from "./lib/config.js";
 import { GigaChatClient, GigaChatError } from "./lib/gigachat.js";
 import { createTools } from "./lib/tools.js";
@@ -40,6 +41,7 @@ const SEARCH_TTL_MS = 2 * 60 * 1000;
 const OFFERS_TTL_MS = 5 * 60 * 1000;
 const OFFER_INDEX_TTL_MS = 15 * 60 * 1000;
 const CAR_CACHE_TTL_MS = 30 * 60 * 1000;
+const TADAM_CACHE_TTL_MS = 30 * 60 * 1000;
 
 const store = createStore(DATA_DIR);
 const db = store.data;
@@ -73,6 +75,29 @@ class ClientError extends Error {
 
 let shopClient = null;
 let shopLoginPromise = null;
+
+const tadamClient = config.tadam.enabled
+  ? new TadamClient({
+      baseUrl: config.tadam.baseUrl,
+      token: config.tadam.token,
+      workerId: config.tadam.workerId,
+      timeoutMs: config.tadam.timeoutMs,
+    })
+  : null;
+
+if (!tadamClient) {
+  console.warn(`[tadam] Поиск по каталогам недоступен: ${config.tadam.reason}`);
+}
+
+function requireTadam() {
+  if (!tadamClient) {
+    throw new TadamError(
+      `Поиск по каталогам не настроен: ${config.tadam.reason || "задайте TADAM_TOKEN и TADAM_WORKER_ID"}`,
+      { code: "CONFIG" }
+    );
+  }
+  return tadamClient;
+}
 
 async function ensureShopLogin() {
   if (shopClient?.authenticated) return shopClient;
@@ -118,6 +143,13 @@ function cleanText(value, max = 400) {
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, max);
+}
+
+function normText(value) {
+  return String(value ?? "")
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .trim();
 }
 
 function numberOr(value, fallback) {
@@ -710,6 +742,495 @@ async function getCarArticles(vehicleId, productId, { offset = 0, limit = 60 } =
   };
 }
 
+const tadamVehicleCache = new Map();
+const tadamOrderInfoCache = new Map();
+const tadamTreeCache = new Map();
+
+function normalizeVin(value) {
+  return cleanText(value, 40).replace(/\s+/g, "").toUpperCase();
+}
+
+function vinKey(value) {
+  return normalizeVin(value).replace(/[^A-Z0-9]/g, "");
+}
+
+function cachedEntry(map, key) {
+  const entry = map.get(key);
+  if (!entry) return null;
+  if (Date.now() - entry.at > TADAM_CACHE_TTL_MS) {
+    map.delete(key);
+    return null;
+  }
+  return entry.data;
+}
+
+function buildVehicle({ orderId, vin, info, car, modifications, created = false }) {
+  const params = info?.parameters && typeof info.parameters === "object" ? info.parameters : {};
+  const productionDate = cleanText(params.productionDate, 40);
+  const yearMatch = /^(\d{4})/.exec(productionDate);
+  return {
+    order_id: cleanText(orderId, 80),
+    car_id: cleanText(info?.id || car?.id || "", 80) || null,
+    vin: cleanText(info?.vin || car?.vin || vin, 40),
+    frame: cleanText(info?.vin2 || car?.vin2 || "", 40) || null,
+    vendor: cleanText(info?.vendor || car?.vendor || "", 60),
+    model: cleanText(info?.model || car?.model || "", 120),
+    production_year: yearMatch ? Number(yearMatch[1]) : null,
+    parameters: {
+      engine_model: cleanText(params.engineModel, 80) || null,
+      engine_capacity_cc: optionalNumber(params.engineCapacity),
+      production_date: productionDate || null,
+      transmission_type: cleanText(params.transmissionType, 60) || null,
+      speed_count: optionalNumber(params.speedCount),
+    },
+    has_catalog: Boolean(info?.hasCatalog),
+    catalog_loaded: Boolean(info?.catalogIsLoaded),
+    is_allow_search: Boolean(info?.isAllowSearch),
+    is_trusty_catalog: Boolean(info?.isTrustyCatalog),
+    created: Boolean(created),
+    modifications: (Array.isArray(modifications) ? modifications : []).map((m) => ({
+      modification_id: cleanText(m?.carInCatalogModificationId, 80) || null,
+      model: cleanText(m?.model, 120) || null,
+      vendor: cleanText(m?.vendor, 60) || null,
+      parameters: Object.fromEntries(
+        (Array.isArray(m?.parameters) ? m.parameters : [])
+          .map((p) => [cleanText(p?.key, 60), cleanText(p?.value, 400)])
+          .filter(([key, value]) => key && value)
+      ),
+    })),
+  };
+}
+
+function vehicleSummary(vehicle) {
+  return {
+    order_id: vehicle.order_id,
+    car_id: vehicle.car_id,
+    vin: vehicle.vin,
+    frame: vehicle.frame,
+    vendor: vehicle.vendor,
+    model: vehicle.model,
+    production_year: vehicle.production_year,
+  };
+}
+
+async function tadamGetCarInfo(orderId) {
+  const key = cleanText(orderId, 80);
+  const cached = cachedEntry(tadamOrderInfoCache, key);
+  if (cached) return cached;
+  const info = await requireTadam().getCarInfo(key);
+  if (!info || typeof info !== "object") {
+    throw new TadamError("Автомобиль не найден в каталоге", { code: "NOT_FOUND" });
+  }
+  tadamOrderInfoCache.set(key, { at: Date.now(), data: info });
+  pruneCache(tadamOrderInfoCache, TADAM_CACHE_TTL_MS, 300);
+  return info;
+}
+
+async function tadamFindCarByVin(vin) {
+  const data = await requireTadam().listCars({ query: vin, skip: 0, take: 20 });
+  const list = Array.isArray(data?.list) ? data.list : [];
+  const key = vinKey(vin);
+  const exact = list.find((car) =>
+    [car?.vin, car?.vin2].some((value) => value && vinKey(value) === key)
+  );
+  if (exact) return exact;
+  return (
+    list.find((car) =>
+      [car?.vin, car?.vin2].some((value) => value && vinKey(value).includes(key))
+    ) || null
+  );
+}
+
+async function tadamOpenVehicleByVin(rawVin, { create = true } = {}) {
+  const vin = normalizeVin(rawVin);
+  if (vin.length < 5) {
+    throw new TadamError("Укажите корректный VIN или Frame-номер", { code: "BAD_VIN" });
+  }
+  const key = vinKey(vin);
+  const cached = cachedEntry(tadamVehicleCache, key);
+  if (cached) return { ...cached, created: false };
+
+  let car = await tadamFindCarByVin(vin);
+  let created = false;
+  let orderId = cleanText(car?.orderId, 80);
+  if (!car) {
+    if (!create) {
+      throw new TadamError(`Автомобиль с VIN ${vin} не найден в каталоге`, { code: "NOT_FOUND" });
+    }
+    const order = await requireTadam().createCarOrder(vin);
+    orderId = cleanText(order?.id || order?.orderId, 80);
+    if (!orderId) {
+      throw new TadamError("Сервис каталога не вернул заказ для VIN", { code: "TADAM_ERROR" });
+    }
+    created = true;
+  }
+
+  const info = await tadamGetCarInfo(orderId);
+  let modifications = [];
+  try {
+    modifications = await requireTadam().getCarModifications(orderId);
+  } catch (err) {
+    if (err?.code === "AUTH" || err?.code === "CONFIG" || err?.code === "LIMIT") throw err;
+  }
+  const vehicle = buildVehicle({ orderId, vin, info, car, modifications, created });
+  tadamVehicleCache.set(key, { at: Date.now(), data: vehicle });
+  if (vehicle.order_id) {
+    tadamOrderInfoCache.set(vehicle.order_id, { at: Date.now(), data: info });
+  }
+  pruneCache(tadamVehicleCache, TADAM_CACHE_TTL_MS, 300);
+  return vehicle;
+}
+
+async function tadamResolveVehicleRef({ vin, orderId }) {
+  const cleanVin = normalizeVin(vin);
+  const cleanOrderId = cleanText(orderId, 80);
+  if (cleanVin) return tadamOpenVehicleByVin(cleanVin);
+  if (cleanOrderId) {
+    for (const [, entry] of tadamVehicleCache) {
+      if (
+        Date.now() - entry.at <= TADAM_CACHE_TTL_MS &&
+        entry.data?.order_id === cleanOrderId
+      ) {
+        return { ...entry.data, created: false };
+      }
+    }
+    const info = await tadamGetCarInfo(cleanOrderId);
+    const vehicle = buildVehicle({ orderId: cleanOrderId, info });
+    if (vehicle.vin) {
+      tadamVehicleCache.set(vinKey(vehicle.vin), { at: Date.now(), data: vehicle });
+      pruneCache(tadamVehicleCache, TADAM_CACHE_TTL_MS, 300);
+    }
+    return vehicle;
+  }
+  throw new TadamError("Укажите VIN (Frame) или order_id автомобиля", { code: "BAD_ARGS" });
+}
+
+async function tadamSearchCatalogArticles(query) {
+  const data = await requireTadam().searchArticles(query);
+  const raw = Array.isArray(data) ? data : [];
+  const seen = new Set();
+  const articles = [];
+  for (const item of raw) {
+    const brand = cleanText(item?.vendor, 80);
+    const article = cleanText(item?.article, 80);
+    if (!brand || !article) continue;
+    const key = normalizeKey(brand, article);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    articles.push({
+      brand,
+      article,
+      name: cleanText(item?.name, 200),
+      is_original: Boolean(item?.isOriginal),
+      usage_weight: numberOr(item?.usageWeight, 0),
+    });
+  }
+  return { query, total: articles.length, articles };
+}
+
+async function tadamGetCatalogTree(carId) {
+  const key = cleanText(carId, 80);
+  const cached = cachedEntry(tadamTreeCache, key);
+  if (cached) return cached;
+  const tree = await requireTadam().getCatalogTree(key);
+  if (!tree || typeof tree !== "object") {
+    throw new TadamError("Каталог автомобиля не найден", { code: "NOT_FOUND" });
+  }
+  tadamTreeCache.set(key, { at: Date.now(), data: tree });
+  pruneCache(tadamTreeCache, TADAM_CACHE_TTL_MS, 100);
+  return tree;
+}
+
+function flattenQuickTree(nodes, path, out) {
+  for (const node of Array.isArray(nodes) ? nodes : []) {
+    const name = cleanText(node?.name, 200);
+    if (!name) continue;
+    const nextPath = path ? `${path} > ${name}` : name;
+    out.push({
+      id: cleanText(node?.id, 80),
+      name,
+      synonyms: cleanText(node?.synonyms, 200),
+      type: cleanText(node?.type, 60),
+      path: nextPath,
+    });
+    flattenQuickTree(node?.nodes, nextPath, out);
+  }
+  return out;
+}
+
+async function tadamGetVehicleCatalog({ vin, orderId, query = "", limit = 50 }) {
+  const vehicle = await tadamResolveVehicleRef({ vin, orderId });
+  if (!vehicle.car_id) {
+    throw new TadamError("Для автомобиля не загружен каталог", { code: "NO_CATALOG" });
+  }
+  const tree = await tadamGetCatalogTree(vehicle.car_id);
+  const q = normText(query);
+  const schemaGroups = Array.isArray(tree.schemasTree) ? tree.schemasTree : [];
+
+  if (q) {
+    const flat = flattenQuickTree(tree.quickTree, "", []);
+    const nodeMatches = flat
+      .filter((node) => normText(`${node.name} ${node.synonyms}`).includes(q))
+      .map((node) => ({
+        group_id: node.type === "parts-on-schema" ? node.id : undefined,
+        id: node.id,
+        name: node.name,
+        path: node.path,
+        type: node.type,
+      }));
+    const schemaMatches = [];
+    for (const group of schemaGroups) {
+      for (const schema of Array.isArray(group?.schemas) ? group.schemas : []) {
+        const name = cleanText(schema?.name, 200);
+        if (!name || !normText(name).includes(q)) continue;
+        schemaMatches.push({
+          schema_id: cleanText(schema?.id, 80),
+          name,
+          group: cleanText(group?.name, 200),
+          image_url: schema?.imageUrl || null,
+        });
+      }
+    }
+    const categories = nodeMatches.slice(0, limit);
+    const schemas = schemaMatches.slice(0, limit);
+    return {
+      vehicle: vehicleSummary(vehicle),
+      order_id: vehicle.order_id,
+      query: cleanText(query, 120),
+      categories_total: nodeMatches.length,
+      categories_returned: categories.length,
+      schemas_total: schemaMatches.length,
+      schemas_returned: schemas.length,
+      truncated: nodeMatches.length > categories.length || schemaMatches.length > schemas.length,
+      categories,
+      schemas,
+    };
+  }
+
+  const categories = (Array.isArray(tree.quickTree) ? tree.quickTree : []).map((category) => ({
+    id: cleanText(category?.id, 80),
+    name: cleanText(category?.name, 200),
+    children: (Array.isArray(category?.nodes) ? category.nodes : []).map((node) => ({
+      id: cleanText(node?.id, 80),
+      name: cleanText(node?.name, 200),
+      type: cleanText(node?.type, 60),
+      has_children: Array.isArray(node?.nodes) && node.nodes.length > 0,
+    })),
+  }));
+  const schema_groups = schemaGroups.map((group) => ({
+    id: cleanText(group?.id, 80),
+    name: cleanText(group?.name, 200),
+    schema_count: Array.isArray(group?.schemas) ? group.schemas.length : 0,
+  }));
+  return {
+    vehicle: vehicleSummary(vehicle),
+    order_id: vehicle.order_id,
+    categories,
+    schema_groups,
+    hint:
+      "Передайте query, чтобы найти узлы и схемы по названию, либо используйте search_vehicle_catalog для поиска детали по названию/позиции.",
+  };
+}
+
+function normalizeArticleRef(article) {
+  return {
+    brand: cleanText(article?.vendor, 80),
+    article: cleanText(article?.value, 80),
+    name: cleanText(article?.text, 200),
+    formatted: cleanText(article?.formattedValue, 80),
+  };
+}
+
+function mapSchemaPosition(position) {
+  return {
+    position: cleanText(position?.position, 40),
+    name: cleanText(position?.name, 200),
+    is_found: Boolean(position?.isFound),
+    coordinates:
+      position?.coordinates && typeof position.coordinates === "object"
+        ? {
+            x: optionalNumber(position.coordinates.x),
+            y: optionalNumber(position.coordinates.y),
+            width: optionalNumber(position.coordinates.width),
+            height: optionalNumber(position.coordinates.height),
+            unit: cleanText(position.coordinates.unit, 10),
+          }
+        : null,
+    parts: (Array.isArray(position?.parts) ? position.parts : []).slice(0, 6).map((part) => ({
+      name: cleanText(part?.name, 200),
+      description: cleanText(part?.description, 160),
+      attributes: (Array.isArray(part?.attributes) ? part.attributes : [])
+        .slice(0, 5)
+        .map((attr) => ({ key: cleanText(attr?.key, 40), value: cleanText(attr?.value, 120) }))
+        .filter((attr) => attr.key && attr.value),
+      articles: (Array.isArray(part?.articles) ? part.articles : [])
+        .slice(0, 6)
+        .map(normalizeArticleRef)
+        .filter((article) => article.article || article.brand),
+    })),
+  };
+}
+
+function normalizeCatalogSchema(schema, { position = "", limit = 120 } = {}) {
+  const allPositions = Array.isArray(schema?.positions) ? schema.positions : [];
+  const posQuery = normText(position);
+  const filtered = posQuery
+    ? allPositions.filter((item) => {
+        const pos = normText(item?.position);
+        const name = normText(item?.name);
+        const partNames = (Array.isArray(item?.parts) ? item.parts : [])
+          .map((part) => normText(part?.name))
+          .join(" ");
+        const articles = (Array.isArray(item?.parts) ? item.parts : [])
+          .flatMap((part) => (Array.isArray(part?.articles) ? part.articles : []))
+          .map((a) => normText(a?.value))
+          .join(" ");
+        return (
+          pos === posQuery ||
+          pos.includes(posQuery) ||
+          name.includes(posQuery) ||
+          partNames.includes(posQuery) ||
+          articles.includes(posQuery)
+        );
+      })
+    : allPositions;
+  const positions = filtered.slice(0, limit).map(mapSchemaPosition);
+  return {
+    schema_id: cleanText(schema?.schemaId || schema?.id, 80),
+    name: cleanText(schema?.name, 200),
+    image_url: schema?.image || schema?.imageUrl || null,
+    positions_total: allPositions.length,
+    positions_matched: filtered.length,
+    positions_returned: positions.length,
+    positions,
+  };
+}
+
+async function tadamSearchVehicleCatalog({ vin, orderId, query, limit = 10 }) {
+  const vehicle = await tadamResolveVehicleRef({ vin, orderId });
+  const data = await requireTadam().searchCatalogWithSchema({
+    orderId: vehicle.order_id,
+    query,
+    searchId: randomUUID(),
+    sessionId: randomUUID(),
+  });
+  const items = Array.isArray(data?.items) ? data.items : Array.isArray(data) ? data : [];
+  const seen = new Set();
+  const results = [];
+
+  const pushResult = (result) => {
+    const key = [
+      result.schema_id || "",
+      result.position || "",
+      result.articles?.[0]?.article || "",
+      result.name || "",
+    ].join("|");
+    if (seen.has(key)) return;
+    seen.add(key);
+    results.push(result);
+  };
+
+  for (const item of items) {
+    const schema = item?.schema && typeof item.schema === "object" ? item.schema : {};
+    const schemaId = cleanText(schema.schemaId || item?.schemaId, 80);
+    const schemaName = cleanText(schema.name || item?.schemaName, 200);
+    const positions = Array.isArray(schema.positions) ? schema.positions : [];
+    const foundPositions = positions.filter((pos) => pos?.isFound);
+    if (foundPositions.length) {
+      for (const position of foundPositions) {
+        for (const part of Array.isArray(position?.parts) ? position.parts : []) {
+          const articles = (Array.isArray(part?.articles) ? part.articles : [])
+            .map((a) => ({
+              brand: cleanText(a?.vendor, 80),
+              article: cleanText(a?.value, 80),
+              name: cleanText(a?.text, 200),
+            }))
+            .filter((a) => a.brand || a.article);
+          if (!articles.length) continue;
+          pushResult({
+            name: cleanText(part?.name || position?.name || item?.name, 200),
+            position: cleanText(position?.position, 40),
+            articles: articles.slice(0, 4),
+            schema_id: schemaId || null,
+            schema_name: schemaName,
+            group_id: cleanText(item?.groupId, 80) || null,
+            rank: numberOr(item?.rank, 0),
+            description: cleanText(part?.description, 160),
+            attributes: (Array.isArray(part?.attributes) ? part.attributes : [])
+              .slice(0, 4)
+              .map((attr) => ({ key: cleanText(attr?.key, 40), value: cleanText(attr?.value, 120) }))
+              .filter((attr) => attr.key && attr.value),
+            image_url: schema.image || item?.image || null,
+          });
+        }
+      }
+      continue;
+    }
+    const fallbackArticles = Array.isArray(item?.articles)
+      ? item.articles.map((value) => ({ brand: "", article: cleanText(value, 80), name: "" }))
+      : item?.article
+      ? [{ brand: "", article: cleanText(item.article, 80), name: cleanText(item?.topName, 200) }]
+      : [];
+    if (!fallbackArticles.length) continue;
+    pushResult({
+      name: cleanText(item?.name || item?.topName, 200),
+      position: cleanText(item?.position, 40),
+      articles: fallbackArticles.slice(0, 4),
+      schema_id: schemaId || null,
+      schema_name: schemaName,
+      group_id: cleanText(item?.groupId, 80) || null,
+      rank: numberOr(item?.rank, 0),
+      description: "",
+      attributes: [],
+      image_url: schema.image || item?.image || null,
+    });
+  }
+
+  const limited = results.slice(0, limit);
+  return {
+    vehicle: vehicleSummary(vehicle),
+    order_id: vehicle.order_id,
+    query,
+    total_found: results.length,
+    returned: limited.length,
+    truncated: results.length > limited.length,
+    results: limited,
+  };
+}
+
+async function tadamGetCatalogSchema({ vin, orderId, schemaId, groupId, position = "", limit = 120 }) {
+  const vehicle = await tadamResolveVehicleRef({ vin, orderId });
+  let source = "catalog";
+  let rawSchemas = [];
+  if (groupId) {
+    source = "group";
+    const data = await requireTadam().getGroupQuick({
+      orderId: vehicle.order_id,
+      groupId,
+    });
+    rawSchemas = Array.isArray(data?.schemas) ? data.schemas : [];
+  } else {
+    const data = await requireTadam().getCatalogSchema({
+      orderId: vehicle.order_id,
+      schemaId,
+    });
+    rawSchemas = data && typeof data === "object" ? [data] : [];
+  }
+  const schemas = rawSchemas
+    .slice(0, 10)
+    .map((schema) => normalizeCatalogSchema(schema, { position, limit }));
+  return {
+    vehicle: vehicleSummary(vehicle),
+    order_id: vehicle.order_id,
+    source,
+    schema_id: schemaId || null,
+    group_id: groupId || null,
+    position_filter: cleanText(position, 80) || null,
+    schemas_total: rawSchemas.length,
+    schemas,
+  };
+}
+
 const tools = createTools({
   searchCandidates,
   getOffers,
@@ -718,6 +1239,11 @@ const tools = createTools({
   getVehicles: getCarVehicles,
   getProducts: getCarProducts,
   getArticles: getCarArticles,
+  searchCatalogArticles: tadamSearchCatalogArticles,
+  getVehicleByVin: (vin) => tadamOpenVehicleByVin(vin),
+  getVehicleCatalog: tadamGetVehicleCatalog,
+  searchVehicleCatalog: tadamSearchVehicleCatalog,
+  getCatalogSchema: tadamGetCatalogSchema,
   publicOffer,
 });
 

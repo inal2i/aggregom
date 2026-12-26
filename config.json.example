@@ -27,5 +27,10 @@
   },
   "mcp": {
     "token": ""
+  },
+  "tadam": {
+    "baseUrl": "https://back.tadam.ai",
+    "token": "",
+    "workerId": ""
   }
 }
