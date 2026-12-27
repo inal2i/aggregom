@@ -12,6 +12,14 @@ import { GigaChatClient, GigaChatError } from "./lib/gigachat.js";
 import { createTools } from "./lib/tools.js";
 import { createMcpServer } from "./lib/mcp.js";
 import { createAssistant, sanitizeMessages } from "./lib/assistant.js";
+import { createRateLimiter } from "./lib/limit.js";
+import {
+  cleanText,
+  normText,
+  numberOr,
+  optionalNumber,
+  positiveInt,
+} from "./lib/util.js";
 import {
   extractCharacteristics,
   extractImagePaths,
@@ -60,6 +68,13 @@ db.sessions = Object.assign(
   Object.create(null),
   db.sessions && typeof db.sessions === "object" ? db.sessions : {}
 );
+
+// Периодическая чистка устаревших корзин и сессий (раньше — только при записи).
+const pruneTimer = setInterval(() => {
+  pruneCarts();
+  pruneSessions();
+}, 15 * 60 * 1000);
+if (typeof pruneTimer.unref === "function") pruneTimer.unref();
 
 const MIME = {
   ".html": "text/html; charset=utf-8",
@@ -147,25 +162,6 @@ async function shopGetBinary(path) {
   }
 }
 
-function cleanText(value, max = 400) {
-  return String(value ?? "")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, max);
-}
-
-function normText(value) {
-  return String(value ?? "")
-    .toLowerCase()
-    .replace(/ё/g, "е")
-    .trim();
-}
-
-function numberOr(value, fallback) {
-  const n = Number(value);
-  return Number.isFinite(n) ? n : fallback;
-}
-
 function ceilTo(value, step) {
   return Math.ceil(value / step) * step;
 }
@@ -251,7 +247,7 @@ function indexOffer(offer, at) {
 }
 
 async function searchCandidates(query) {
-  const key = query.toLowerCase();
+  const key = normText(query);
   const cached = searchCache.get(key);
   if (cached && Date.now() - cached.at < SEARCH_TTL_MS) return cached.data;
 
@@ -637,9 +633,9 @@ function pruneCarts() {
   }
 }
 
-function getCart(req, res) {
+function findCart(req) {
   const token = parseCookies(req.headers.cookie)[CART_COOKIE];
-  let id = /^[a-f0-9]{32}$/.test(String(token || "")) ? token : null;
+  const id = /^[a-f0-9]{32}$/.test(String(token || "")) ? token : null;
   let cart = id ? db.carts[id] : null;
   if (cart) {
     const ts = Date.parse(cart.updatedAt || cart.createdAt || 0);
@@ -649,16 +645,20 @@ function getCart(req, res) {
       store.touch();
     }
   }
-  if (!cart) {
-    pruneCarts();
-    id = randomBytes(16).toString("hex");
-    const now = new Date().toISOString();
-    cart = { id, createdAt: now, updatedAt: now, items: {} };
-    db.carts[id] = cart;
-    setCartCookie(req, res, id, Math.floor(CART_TTL_MS / 1000));
-    store.touch();
-  }
   return cart;
+}
+
+function ensureCart(req, res) {
+  const cart = findCart(req);
+  if (cart) return cart;
+  pruneCarts();
+  const id = randomBytes(16).toString("hex");
+  const now = new Date().toISOString();
+  const newCart = { id, createdAt: now, updatedAt: now, items: {} };
+  db.carts[id] = newCart;
+  setCartCookie(req, res, id, Math.floor(CART_TTL_MS / 1000));
+  store.touch();
+  return newCart;
 }
 
 function publicCart(cart) {
@@ -751,17 +751,6 @@ function publicOffer(offer) {
 }
 
 const carCache = new Map();
-
-function optionalNumber(value) {
-  if (value === null || value === undefined || value === "") return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
-}
-
-function positiveInt(value) {
-  const n = Number(value);
-  return Number.isInteger(n) && n > 0 && n <= 2_000_000_000 ? n : null;
-}
 
 async function carFetch(path) {
   const cached = carCache.get(path);
@@ -1454,11 +1443,28 @@ function assistantRateLimited(req) {
   return false;
 }
 
+const productLimiter = createRateLimiter({ perMinute: 40 });
+const cartLimiter = createRateLimiter({ perMinute: 60 });
+
+function apiLimited(req, limiter) {
+  if (!limiter) return false;
+  return limiter.hit(clientIp(req)) ? false : true;
+}
+
 async function handleAPI(req, res, url) {
   const path = url.pathname;
   const method = req.method;
+  const isGet = method === "GET" || method === "HEAD";
+  const isPost = method === "POST";
 
-  if (path === "/api/health" && method === "GET") {
+  if (path === "/api/product" && isGet && apiLimited(req, productLimiter)) {
+    return sendError(res, 429, "Слишком много запросов к поиску — подождите минуту");
+  }
+  if (path.startsWith("/api/cart") && apiLimited(req, cartLimiter)) {
+    return sendError(res, 429, "Слишком много запросов к корзине — подождите минуту");
+  }
+
+  if (path === "/api/health" && isGet) {
     return sendJSON(res, 200, { ok: true, time: new Date().toISOString() });
   }
 
@@ -1474,7 +1480,7 @@ async function handleAPI(req, res, url) {
   }
 
   try {
-    if (path === "/api/auth/me" && method === "GET") {
+    if (path === "/api/auth/me" && isGet) {
       const current = getSession(req);
       return sendJSON(res, 200, { user: current ? publicUser(current.user) : null });
     }
@@ -1544,7 +1550,7 @@ async function handleAPI(req, res, url) {
       return sendJSON(res, 200, { ok: true });
     }
 
-    if (path === "/api/settings/vehicle" && method === "GET") {
+    if (path === "/api/settings/vehicle" && isGet) {
       const current = getSession(req);
       const source = current ? "account" : "cookie";
       const vin = current ? userVehicleId(current.user) : guestVehicleId(req);
@@ -1730,7 +1736,7 @@ async function handleAPI(req, res, url) {
       return;
     }
 
-    if (path === "/api/product" && method === "GET") {
+    if (path === "/api/product" && isGet) {
       const brand = cleanText(url.searchParams.get("brand") || "", 80);
       const article = cleanText(url.searchParams.get("article") || "", 80);
       const name = cleanText(url.searchParams.get("name") || "", 400);
@@ -1745,7 +1751,7 @@ async function handleAPI(req, res, url) {
       });
     }
 
-    if (path === "/api/product/image" && method === "GET") {
+    if (path === "/api/product/image" && isGet) {
       const src = normalizeImagePath(url.searchParams.get("src") || "");
       if (!src) return sendError(res, 400, "Некорректный адрес изображения");
       const image = await shopGetBinary(src);
@@ -1758,12 +1764,12 @@ async function handleAPI(req, res, url) {
       return res.end(image.data);
     }
 
-    if (path === "/api/cart" && method === "GET") {
-      const cart = getCart(req, res);
+    if (path === "/api/cart" && isGet) {
+      const cart = findCart(req);
       return sendJSON(res, 200, publicCart(cart));
     }
 
-    if (path === "/api/cart/add" && method === "POST") {
+    if (path === "/api/cart/add" && isPost) {
       const body = await readJson(req);
       const offerId = cleanText(body.offerId, 64);
       const brand = cleanText(body.brand, 80);
@@ -1784,7 +1790,7 @@ async function handleAPI(req, res, url) {
       }
       if (!offer) return sendError(res, 404, "Товар недоступен", "NOT_FOUND");
 
-      const cart = getCart(req, res);
+      const cart = ensureCart(req, res);
       const existing = cart.items[offer.id];
       const maxQty = Math.min(99, Math.max(1, offer.quantity || 99));
       const nextQty = Math.min(maxQty, (existing?.quantity || 0) + quantity);
@@ -1813,7 +1819,7 @@ async function handleAPI(req, res, url) {
       if (!itemId || !Number.isFinite(quantity)) {
         return sendError(res, 400, "Некорректные данные");
       }
-      const cart = getCart(req, res);
+      const cart = ensureCart(req, res);
       const item = cart.items[itemId];
       if (!item) return sendError(res, 404, "Товар не найден в корзине");
       if (quantity <= 0) {
@@ -1830,7 +1836,7 @@ async function handleAPI(req, res, url) {
       const body = await readJson(req);
       const itemId = cleanText(body.itemId, 64);
       if (!itemId) return sendError(res, 400, "Не указан товар");
-      const cart = getCart(req, res);
+      const cart = ensureCart(req, res);
       if (cart.items[itemId]) {
         delete cart.items[itemId];
         touchCart(cart);
@@ -1839,7 +1845,7 @@ async function handleAPI(req, res, url) {
     }
 
     if (path === "/api/cart/clear" && method === "POST") {
-      const cart = getCart(req, res);
+      const cart = ensureCart(req, res);
       if (Object.keys(cart.items || {}).length) {
         cart.items = {};
         touchCart(cart);
@@ -1872,15 +1878,19 @@ async function serveStatic(req, res, path) {
   const file = join(PUBLIC_DIR, relative);
   if (!file.startsWith(PUBLIC_DIR)) return sendError(res, 403, "Доступ запрещён");
 
+  const ext = extname(file).toLowerCase();
   try {
     const content = await readFile(file);
-    const type = MIME[extname(file).toLowerCase()] || "application/octet-stream";
+    const type = MIME[ext] || "application/octet-stream";
     res.writeHead(200, {
       "content-type": type,
       "cache-control": "no-cache",
     });
     res.end(content);
+    return;
   } catch {
+    // Существующий файл с расширением (robots.txt, иконка и т.п.) — честный 404.
+    if (ext && MIME[ext]) return sendError(res, 404, "Не найдено");
     try {
       const index = await readFile(join(PUBLIC_DIR, "index.html"));
       res.writeHead(200, {
@@ -1888,6 +1898,7 @@ async function serveStatic(req, res, path) {
         "cache-control": "no-cache",
       });
       res.end(index);
+      return;
     } catch {
       sendError(res, 404, "Не найдено");
     }

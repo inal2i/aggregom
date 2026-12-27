@@ -1,12 +1,23 @@
 #!/usr/bin/env bash
 # Деплой витрины автозапчастей на сервер.
+# Адрес и пользователь задаются переменными окружения (в репозиторий не кладём).
 set -euo pipefail
 
+# Локальные значения по умолчанию (не в git): ~/.config/aggregom/deploy.env
+# Перекрываются явным экспортом: REMOTE_USER=... APP_HOST=... ./deploy.sh
+if [ -z "${REMOTE_USER:-}" ] || [ -z "${APP_HOST:-}" ]; then
+  if [ -f "$HOME/.config/aggregom/deploy.env" ]; then
+    set -a
+    . "$HOME/.config/aggregom/deploy.env"
+    set +a
+  fi
+fi
+
+: "${REMOTE_USER:?Задайте REMOTE_USER (например: export REMOTE_USER=inca)}"
+: "${APP_HOST:?Задайте APP_HOST (например: export APP_HOST=203.0.113.10)}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-REMOTE_USER="${REMOTE_USER:-inca}"
-APP_HOST="${APP_HOST:-2.59.43.230}"
 APP_DIR="${APP_DIR:-/home/inca/aggregom}"
 APP_PORT="${APP_PORT:-3011}"
 SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=8)
@@ -50,7 +61,8 @@ rm -f "$TMP_CRON"
 if [ -f "$APP_DIR/app.pid" ]; then
   kill "$(cat "$APP_DIR/app.pid")" 2>/dev/null || true
 fi
-pkill -f "$APP_DIR/server.js" 2>/dev/null || true
+# Останавливаем только процесс node с этим точным путём скрипта в аргументах.
+pgrep -f "$APP_DIR/server.js" | xargs -r kill 2>/dev/null || true
 sleep 1
 "$APP_DIR/run.sh"
 REMOTE

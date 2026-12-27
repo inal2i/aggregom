@@ -1,4 +1,8 @@
-import { findVinCandidates, validateVehicleId } from "./vin.js";
+import {
+  findVinCandidates,
+  validateVehicleId,
+  isKnownWmi,
+} from "./vin.js";
 
 const state = {
   cart: { items: [], total: 0, count: 0 },
@@ -851,11 +855,18 @@ function renderVehicleCandidates() {
     list
       .map((item) => {
         const active = item.vin === current;
+        const isFrame = item.kind === "frame";
+        const title = isFrame
+          ? "Frame-номер"
+          : item.checksumValid
+          ? "Контрольный символ совпадает"
+          : "Контрольный символ не совпадает";
+        const mark = isFrame ? "" : item.checksumValid ? " ✓" : " ?";
         return `<button type="button" class="vehicle-candidate${
           active ? " active" : ""
-        }" data-vin="${esc(item.vin)}" title="${
-          item.checksumValid ? "Контрольный символ совпадает" : "Контрольный символ не совпадает"
-        }">${esc(item.vin)}${item.checksumValid ? " ✓" : " ?"}</button>`;
+        }" data-vin="${esc(item.vin)}" title="${title}">${esc(item.vin)}${mark}${
+          isFrame ? " · Frame" : ""
+        }</button>`;
       })
       .join("");
 }
@@ -1022,8 +1033,122 @@ function openVehicle() {
 }
 
 function closeVehicle() {
+  stopVehicleCamera();
   $("#vehicle-overlay").hidden = true;
   if ($("#auth-overlay")?.hidden) document.body.classList.remove("modal-open");
+}
+
+// --- Кастомный видоискатель камеры (мобильные устройства) ---
+// Позволяет показать рамку кадра и подсказки поверх живого видео.
+// Если getUserMedia недоступен (нет HTTPS или отказ в доступе),
+// открываем нативную камеру через capture-инпут.
+let vehicleCamStream = null;
+
+function setVehicleCamStatus(text) {
+  const el = $("#vehicle-cam-status");
+  if (!el) return;
+  if (text) {
+    el.textContent = text;
+    el.hidden = false;
+  } else {
+    el.textContent = "";
+    el.hidden = true;
+  }
+}
+
+function stopVehicleCamera() {
+  if (vehicleCamStream) {
+    vehicleCamStream.getTracks().forEach((track) => track.stop());
+    vehicleCamStream = null;
+  }
+  const video = $("#vehicle-cam-video");
+  if (video) video.srcObject = null;
+  const overlay = $("#vehicle-cam-overlay");
+  if (overlay) overlay.hidden = true;
+}
+
+async function openVehicleCamera() {
+  if (!navigator.mediaDevices?.getUserMedia) return false;
+  const overlay = $("#vehicle-cam-overlay");
+  const video = $("#vehicle-cam-video");
+  if (!overlay || !video) return false;
+  try {
+    setVehicleCamStatus("Запрашиваем доступ к камере…");
+    overlay.hidden = false;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: { ideal: "environment" },
+        width: { ideal: 1920 },
+        height: { ideal: 1080 },
+      },
+    });
+    vehicleCamStream = stream;
+    video.srcObject = stream;
+    video.hidden = false;
+    await video.play().catch(() => {});
+    setVehicleCamStatus(null);
+    return true;
+  } catch (err) {
+    console.info("[vehicle-cam] видоискатель недоступен", err?.message || err);
+    stopVehicleCamera();
+    return false;
+  }
+}
+
+// Кроп кадра по рамке видоискателя с учётом object-fit: cover у видео
+function captureVehicleCameraFrame() {
+  const video = $("#vehicle-cam-video");
+  const frame = $("#vehicle-cam-frame");
+  if (!video || !vehicleCamStream || !video.videoWidth) return null;
+  const vw = video.videoWidth;
+  const vh = video.videoHeight;
+  const viewport = video.parentElement.getBoundingClientRect();
+  let sx = 0;
+  let sy = 0;
+  let sw = vw;
+  let sh = vh;
+  if (frame) {
+    const frameRect = frame.getBoundingClientRect();
+    const scale = Math.max(viewport.width / vw, viewport.height / vh);
+    const offX = (viewport.width - vw * scale) / 2;
+    const offY = (viewport.height - vh * scale) / 2;
+    const cropX = Math.floor((frameRect.left - viewport.left - offX) / scale);
+    const cropY = Math.floor((frameRect.top - viewport.top - offY) / scale);
+    const cropW = Math.floor(frameRect.width / scale);
+    const cropH = Math.floor(frameRect.height / scale);
+    if (cropW >= 40 && cropH >= 40) {
+      sx = Math.max(0, cropX);
+      sy = Math.max(0, cropY);
+      sw = Math.min(vw - sx, cropW);
+      sh = Math.min(vh - sy, cropH);
+    }
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = sw;
+  canvas.height = sh;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, sw, sh);
+  return new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+}
+
+async function shootVehicleCamera() {
+  const flash = $("#vehicle-cam-flash");
+  if (flash) {
+    flash.hidden = false;
+    flash.classList.remove("is-active");
+    void flash.offsetWidth; // перезапуск анимации
+    flash.classList.add("is-active");
+  }
+  const blob = await captureVehicleCameraFrame();
+  stopVehicleCamera();
+  if (!blob) {
+    toast("Кадр не получен — попробуйте ещё раз");
+    return;
+  }
+  await handleVehiclePhoto(
+    new File([blob], "camera.jpg", { type: "image/jpeg" })
+  );
 }
 
 function loadTesseract() {
@@ -1103,6 +1228,56 @@ async function decodeVehicleImage(file) {
   });
 }
 
+const OCR_FULL_WHITELIST = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-";
+// Для кропов номера: без I, O и Q — иначе OCR рисует «I» вместо «B»
+// и коррекция по контрольной сумме выбирает ложный VIN.
+const OCR_VIN_WHITELIST = "ABCDEFGHJKLMNPRSTUVWXYZ0123456789-";
+
+function clampByte(value) {
+  return value < 0 ? 0 : value > 255 ? 255 : value;
+}
+
+function normalizeGrayscaleCanvas(ctx, width, height) {
+  const imageData = ctx.getImageData(0, 0, width, height);
+  const data = imageData.data;
+  const total = width * height;
+  const hist = new Uint32Array(256);
+  for (let i = 0, p = 0; i < total; i += 1, p += 4) {
+    const gray = Math.round(
+      data[p] * 0.299 + data[p + 1] * 0.587 + data[p + 2] * 0.114
+    );
+    data[p] = gray;
+    data[p + 1] = gray;
+    data[p + 2] = gray;
+    hist[gray] += 1;
+  }
+
+  let low = 0;
+  let acc = 0;
+  const lowTarget = total * 0.001;
+  while (low < 255 && acc < lowTarget) {
+    acc += hist[low];
+    low += 1;
+  }
+  let high = 255;
+  acc = 0;
+  const highTarget = total * 0.005;
+  while (high > 0 && acc < highTarget) {
+    acc += hist[high];
+    high -= 1;
+  }
+  if (high - low >= 24) {
+    const span = high - low;
+    for (let p = 0; p < data.length; p += 4) {
+      const value = clampByte(Math.round(((data[p] - low) / span) * 255));
+      data[p] = value;
+      data[p + 1] = value;
+      data[p + 2] = value;
+    }
+  }
+  ctx.putImageData(imageData, 0, 0);
+}
+
 function prepareVehicleImage(image) {
   const width = image.width || image.naturalWidth || 0;
   const height = image.height || image.naturalHeight || 0;
@@ -1117,102 +1292,23 @@ function prepareVehicleImage(image) {
   const previewUrl = previewCanvas.toDataURL("image/jpeg", 0.84);
 
   const maxSide = Math.max(width, height);
+  const maxOcrSide = 2200;
+  const minOcrSide = 1600;
   let scale = 1;
-  if (maxSide > 2000) scale = 2000 / maxSide;
-  else if (maxSide < 1100) scale = Math.min(4, 2000 / maxSide); // увеличено до 4x для мелких фото
+  if (maxSide > maxOcrSide) scale = maxOcrSide / maxSide;
+  else if (maxSide < minOcrSide) scale = Math.min(3, minOcrSide / maxSide);
   const ocrWidth = Math.max(1, Math.round(width * scale));
   const ocrHeight = Math.max(1, Math.round(height * scale));
 
-  // --- Канал R (часто лучше для печати на бланках)
-  const rCanvas = document.createElement("canvas");
-  rCanvas.width = ocrWidth;
-  rCanvas.height = ocrHeight;
-  const rCtx = rCanvas.getContext("2d", { willReadFrequently: true });
-  rCtx.drawImage(image, 0, 0, ocrWidth, ocrHeight);
-  const rData = rCtx.getImageData(0, 0, ocrWidth, ocrHeight);
-  const rp = rData.data;
-  for (let i = 0; i < rp.length; i += 4) {
-    rp[i + 1] = rp[i];
-    rp[i + 2] = rp[i];
-  }
-  rCtx.putImageData(rData, 0, 0);
+  const grayCanvas = document.createElement("canvas");
+  grayCanvas.width = ocrWidth;
+  grayCanvas.height = ocrHeight;
+  const grayCtx = grayCanvas.getContext("2d", { willReadFrequently: true });
+  grayCtx.drawImage(image, 0, 0, ocrWidth, ocrHeight);
+  normalizeGrayscaleCanvas(grayCtx, ocrWidth, ocrHeight);
+  const highPassCanvas = buildHighPassCanvas(grayCanvas, scale);
 
-  // --- Высокочастотная фильтрация (вычитание фона)
-  const divisor = Math.max(4, Math.round(16 * scale));
-  const smallWidth = Math.max(8, Math.round(ocrWidth / divisor));
-  const smallHeight = Math.max(8, Math.round(ocrHeight / divisor));
-  const smallCanvas = document.createElement("canvas");
-  smallCanvas.width = smallWidth;
-  smallCanvas.height = smallHeight;
-  const smallCtx = smallCanvas.getContext("2d");
-  smallCtx.imageSmoothingEnabled = true;
-  smallCtx.imageSmoothingQuality = "high";
-  smallCtx.drawImage(rCanvas, 0, 0, ocrWidth, ocrHeight, 0, 0, smallWidth, smallHeight);
-
-  const bgCanvas = document.createElement("canvas");
-  bgCanvas.width = ocrWidth;
-  bgCanvas.height = ocrHeight;
-  const bgCtx = bgCanvas.getContext("2d", { willReadFrequently: true });
-  bgCtx.imageSmoothingEnabled = true;
-  bgCtx.imageSmoothingQuality = "high";
-  bgCtx.drawImage(smallCanvas, 0, 0, smallWidth, smallHeight, 0, 0, ocrWidth, ocrHeight);
-
-  const srcCtx = rCanvas.getContext("2d", { willReadFrequently: true });
-  const src = srcCtx.getImageData(0, 0, ocrWidth, ocrHeight).data;
-  const bg = bgCtx.getImageData(0, 0, ocrWidth, ocrHeight).data;
-  const total = ocrWidth * ocrHeight;
-  const diff = new Int16Array(total);
-  const hist = new Uint32Array(512);
-  for (let i = 0, p = 0; i < total; i += 1, p += 4) {
-    const d = bg[p] - src[p];
-    diff[i] = d;
-    hist[d + 255] += 1;
-  }
-
-  const lowTarget = total * 0.05;
-  const highTarget = total * 0.995;
-  let acc = 0;
-  let lo = -255;
-  for (let b = 0; b < 512; b += 1) {
-    acc += hist[b];
-    if (acc >= lowTarget) {
-      lo = b - 255;
-      break;
-    }
-  }
-  acc = 0;
-  let hi = 255;
-  for (let b = 0; b < 512; b += 1) {
-    acc += hist[b];
-    if (acc >= highTarget) {
-      hi = b - 255;
-      break;
-    }
-  }
-  const span = Math.max(16, hi - lo);
-
-  const hpCanvas = document.createElement("canvas");
-  hpCanvas.width = ocrWidth;
-  hpCanvas.height = ocrHeight;
-  const hpCtx = hpCanvas.getContext("2d");
-  const outData = hpCtx.createImageData(ocrWidth, ocrHeight);
-  const od = outData.data;
-  for (let i = 0, p = 0; i < total; i += 1, p += 4) {
-    let v = ((diff[i] - lo) / span) * 255;
-    v = v < 0 ? 0 : v > 255 ? 255 : v;
-    const gray = Math.round(255 - v);
-    od[p] = gray;
-    od[p + 1] = gray;
-    od[p + 2] = gray;
-    od[p + 3] = 255;
-  }
-  hpCtx.putImageData(outData, 0, 0);
-
-  // Основной OCR-канвас: используем высокочастотный результат
-  const ocrCanvas = hpCanvas;
-
-  if (typeof image.close === "function") image.close();
-  return { previewUrl, ocrCanvas, grayCanvas: rCanvas, scale };
+  return { previewUrl, grayCanvas, highPassCanvas, scale, ocrWidth, ocrHeight };
 }
 
 function buildHighPassCanvas(grayCanvas, scale) {
@@ -1292,6 +1388,543 @@ function buildHighPassCanvas(grayCanvas, scale) {
   return outCanvas;
 }
 
+function buildAdaptiveCanvas(grayCanvas, { radius, factor = 0.86 } = {}) {
+  const width = grayCanvas.width;
+  const height = grayCanvas.height;
+  const srcCtx = grayCanvas.getContext("2d", { willReadFrequently: true });
+  const src = srcCtx.getImageData(0, 0, width, height).data;
+  const stride = width + 1;
+  const integral = new Uint32Array(stride * (height + 1));
+  for (let y = 0; y < height; y += 1) {
+    let rowSum = 0;
+    const prevRow = y * stride;
+    const nextRow = (y + 1) * stride;
+    for (let x = 0; x < width; x += 1) {
+      rowSum += src[(y * width + x) * 4];
+      integral[nextRow + x + 1] = integral[prevRow + x + 1] + rowSum;
+    }
+  }
+
+  const r = radius || Math.max(12, Math.min(80, Math.round(Math.min(width, height) / 28)));
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = width;
+  outCanvas.height = height;
+  const outCtx = outCanvas.getContext("2d");
+  const outData = outCtx.createImageData(width, height);
+  const out = outData.data;
+  for (let y = 0; y < height; y += 1) {
+    const y1 = Math.max(0, y - r);
+    const y2 = Math.min(height - 1, y + r);
+    const top = y1 * stride;
+    const bottom = (y2 + 1) * stride;
+    for (let x = 0; x < width; x += 1) {
+      const x1 = Math.max(0, x - r);
+      const x2 = Math.min(width - 1, x + r);
+      const sum =
+        integral[bottom + x2 + 1] -
+        integral[top + x2 + 1] -
+        integral[bottom + x1] +
+        integral[top + x1];
+      const count = (x2 - x1 + 1) * (y2 - y1 + 1);
+      const p = (y * width + x) * 4;
+      // Тёмный текст на светлом фоне -> 0, фон -> 255.
+      const value = src[p] * count < sum * 0.86 ? 0 : 255;
+      out[p] = value;
+      out[p + 1] = value;
+      out[p + 2] = value;
+      out[p + 3] = 255;
+    }
+  }
+  outCtx.putImageData(outData, 0, 0);
+  return outCanvas;
+}
+
+function buildInvertedCanvas(grayCanvas) {
+  const width = grayCanvas.width;
+  const height = grayCanvas.height;
+  const srcCtx = grayCanvas.getContext("2d", { willReadFrequently: true });
+  const src = srcCtx.getImageData(0, 0, width, height);
+  const data = src.data;
+  for (let p = 0; p < data.length; p += 4) {
+    const value = 255 - data[p];
+    data[p] = value;
+    data[p + 1] = value;
+    data[p + 2] = value;
+  }
+  const outCanvas = document.createElement("canvas");
+  outCanvas.width = width;
+  outCanvas.height = height;
+  outCanvas.getContext("2d").putImageData(src, 0, 0);
+  return outCanvas;
+}
+
+// Межклассовая дисперсия Отсу — чем больше, тем контрастнее канал для текста.
+function otsuStats(hist, total) {
+  let sum = 0;
+  for (let i = 0; i < 256; i += 1) sum += i * hist[i];
+  let sumB = 0;
+  let wB = 0;
+  let best = 0;
+  let bestThreshold = 128;
+  for (let t = 0; t < 256; t += 1) {
+    wB += hist[t];
+    if (!wB) continue;
+    const wF = total - wB;
+    if (!wF) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB;
+    const mF = (sum - sumB) / wF;
+    const v = wB * wF * (mB - mF) * (mB - mF);
+    if (v > best) {
+      best = v;
+      bestThreshold = t;
+    }
+  }
+  return { variance: best, threshold: bestThreshold };
+}
+
+// Выбирает цветовой канал (r/g/b/luma) с максимальным контрастом на участке.
+// Например, для розового бланка СТС красный канал убирает фон и сетку.
+function pickBestChannel(image, rect) {
+  const previewWidth = Math.min(600, Math.max(1, Math.round(rect.width)));
+  const previewHeight = Math.max(
+    1,
+    Math.round((rect.height / rect.width) * previewWidth)
+  );
+  const canvas = document.createElement("canvas");
+  canvas.width = previewWidth;
+  canvas.height = previewHeight;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.drawImage(
+    image,
+    rect.x,
+    rect.y,
+    rect.width,
+    rect.height,
+    0,
+    0,
+    previewWidth,
+    previewHeight
+  );
+  const data = ctx.getImageData(0, 0, previewWidth, previewHeight).data;
+  const total = previewWidth * previewHeight;
+  const hists = {
+    r: new Uint32Array(256),
+    g: new Uint32Array(256),
+    b: new Uint32Array(256),
+    luma: new Uint32Array(256),
+  };
+  for (let i = 0, p = 0; i < total; i += 1, p += 4) {
+    hists.r[data[p]] += 1;
+    hists.g[data[p + 1]] += 1;
+    hists.b[data[p + 2]] += 1;
+    const gray = Math.round(
+      data[p] * 0.299 + data[p + 1] * 0.587 + data[p + 2] * 0.114
+    );
+    hists.luma[gray] += 1;
+  }
+  let best = "luma";
+  let bestScore = -1;
+  for (const key of ["r", "g", "b", "luma"]) {
+    const score = otsuStats(hists[key], total).variance;
+    if (score > bestScore) {
+      bestScore = score;
+      best = key;
+    }
+  }
+  return best;
+}
+
+// Определяет прямоугольник самой плотной строки текста на кропе. Bbox от
+// Tesseract часто захватывает соседние строки и рамки, а лишний фон сбивает
+// PSM 7: ищем непрерывные серии «чернильных» строк и берём самую крупную.
+// Для колонок используем растянутый контраст — иначе градиент освещения
+// «съедает» светлые символы справа. Тёмную рамку фото отрезаем по самому
+// большому разрыву между колонками.
+// Возвращает прямоугольник в координатах канвы или null, если обрезать нечего.
+function inkTrimRect(canvas) {
+  const width = canvas.width;
+  const height = canvas.height;
+  if (width < 40 || height < 20) return null;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const data = ctx.getImageData(0, 0, width, height).data;
+  const total = width * height;
+  const hist = new Uint32Array(256);
+  for (let p = 0; p < data.length; p += 4) hist[data[p]] += 1;
+  const rowLevel = Math.max(
+    1,
+    Math.round(otsuStats(hist, total).threshold * 0.75)
+  );
+
+  // Растяжение контраста 2%..98% по гистограмме.
+  let acc = 0;
+  let low = 0;
+  while (low < 255 && acc < total * 0.02) {
+    acc += hist[low];
+    low += 1;
+  }
+  acc = 0;
+  let high = 255;
+  while (high > 0 && acc < total * 0.02) {
+    acc += hist[high];
+    high -= 1;
+  }
+  const lut = new Uint8Array(256);
+  const span = Math.max(1, high - low);
+  for (let i = 0; i < 256; i += 1) {
+    lut[i] = clampByte(Math.round(((i - low) / span) * 255));
+  }
+  const stretchedHist = new Uint32Array(256);
+  for (let i = 0; i < 256; i += 1) stretchedHist[lut[i]] += hist[i];
+  const colLevel = Math.max(
+    1,
+    Math.round(otsuStats(stretchedHist, total).threshold * 0.75)
+  );
+
+  const isInkRow = (p) => data[p * 4] < rowLevel;
+  const isInkCol = (p) => lut[data[p * 4]] < colLevel;
+
+  const rowInk = new Uint32Array(height);
+  for (let y = 0; y < height; y += 1) {
+    const row = y * width;
+    for (let x = 0; x < width; x += 1) {
+      if (isInkRow(row + x)) rowInk[y] += 1;
+    }
+  }
+  let rowMax = 0;
+  for (let y = 0; y < height; y += 1) rowMax = Math.max(rowMax, rowInk[y]);
+  const rowThreshold = Math.max(2, Math.round(rowMax * 0.25));
+  const rowRuns = [];
+  let runStart = -1;
+  for (let y = 0; y < height; y += 1) {
+    const on = rowInk[y] >= rowThreshold;
+    if (on && runStart < 0) runStart = y;
+    if (!on && runStart >= 0) {
+      rowRuns.push([runStart, y - 1]);
+      runStart = -1;
+    }
+  }
+  if (runStart >= 0) rowRuns.push([runStart, height - 1]);
+  if (!rowRuns.length) return null;
+  let band = rowRuns[0];
+  for (const run of rowRuns) {
+    if (run[1] - run[0] > band[1] - band[0]) band = run;
+  }
+  const bandHeight = band[1] - band[0] + 1;
+  const bandPad = Math.max(6, Math.round(bandHeight * 0.4));
+  const y0 = Math.max(0, band[0] - bandPad);
+  const y1 = Math.min(height - 1, band[1] + bandPad);
+
+  const colInk = new Uint32Array(width);
+  for (let y = y0; y <= y1; y += 1) {
+    const row = y * width;
+    for (let x = 0; x < width; x += 1) {
+      if (isInkCol(row + x)) colInk[x] += 1;
+    }
+  }
+  let colMax = 0;
+  for (let x = 0; x < width; x += 1) colMax = Math.max(colMax, colInk[x]);
+  const colThreshold = Math.max(1, Math.round(colMax * 0.2));
+  const colRuns = [];
+  runStart = -1;
+  for (let x = 0; x < width; x += 1) {
+    const on = colInk[x] >= colThreshold;
+    if (on && runStart < 0) runStart = x;
+    if (!on && runStart >= 0) {
+      colRuns.push([runStart, x - 1]);
+      runStart = -1;
+    }
+  }
+  if (runStart >= 0) colRuns.push([runStart, width - 1]);
+  let x0 = colRuns.length ? colRuns[0][0] : 0;
+  let x1 = colRuns.length ? colRuns[colRuns.length - 1][1] : width - 1;
+  if (colRuns.length > 1) {
+    let gapIndex = -1;
+    let gapWidth = 0;
+    for (let i = 0; i < colRuns.length - 1; i += 1) {
+      const w = colRuns[i + 1][0] - colRuns[i][1] - 1;
+      if (w > gapWidth) {
+        gapWidth = w;
+        gapIndex = i;
+      }
+    }
+    if (gapWidth > Math.max(120, bandHeight * 3)) {
+      const leftRuns = gapIndex + 1;
+      const rightRuns = colRuns.length - leftRuns;
+      if (leftRuns > rightRuns) {
+        x1 = colRuns[gapIndex][1];
+      } else {
+        x0 = colRuns[gapIndex + 1][0];
+      }
+    }
+  }
+  // Слева — минимальный запас, справа — большой: у штампованных номеров часто
+  // есть смещённый повторный оттиск, и обрезанный справа номер Tesseract
+  // собирает с ошибками.
+  const marginX = Math.max(8, Math.round(bandHeight * 0.4));
+  const marginRight = Math.max(marginX, Math.round(bandHeight * 5.7));
+  const y0Margin = Math.max(6, Math.round(bandHeight * 0.75));
+  const y1Margin = Math.max(6, Math.round(bandHeight * 0.35));
+  x0 = Math.max(0, x0 - marginX);
+  x1 = Math.min(width - 1, x1 + marginRight);
+  const bandY0 = Math.max(0, band[0] - y0Margin);
+  const bandY1 = Math.min(height - 1, band[1] + y1Margin);
+  const trimmedWidth = x1 - x0 + 1;
+  const trimmedHeight = bandY1 - bandY0 + 1;
+  if (trimmedWidth < 24 || trimmedHeight < 12) return null;
+  if (trimmedWidth >= width * 0.9 && trimmedHeight >= height * 0.9) return null;
+  return { x: x0, y: bandY0, width: trimmedWidth, height: trimmedHeight };
+}
+
+// Перекладывает один канал изображения в градации серого.
+function applyCanvasChannel(canvas, channel) {
+  if (!channel || channel === "luma") return canvas;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+  const data = imageData.data;
+  const offset = channel === "r" ? 0 : channel === "g" ? 1 : 2;
+  for (let p = 0; p < data.length; p += 4) {
+    const gray = data[p + offset];
+    data[p] = gray;
+    data[p + 1] = gray;
+    data[p + 2] = gray;
+  }
+  ctx.putImageData(imageData, 0, 0);
+  return canvas;
+}
+
+// Переводит bbox строки/слова из координат OCR-канвы в координаты исходного фото.
+function sourceRectForLine(bbox, scale, srcWidth, srcHeight, kind = "line") {
+  const inv = 1 / (scale || 1);
+  const x0 = bbox.x0 * inv;
+  const y0 = bbox.y0 * inv;
+  const x1 = Math.min(srcWidth, bbox.x1 * inv);
+  const y1 = Math.min(srcHeight, bbox.y1 * inv);
+  const boxHeight = Math.max(4, y1 - y0);
+  const padXFactor = kind === "word" ? 0.5 : 0.9;
+  const padYFactor = kind === "word" ? 0.25 : 0.6;
+  const padX = Math.max(8, Math.round(boxHeight * padXFactor));
+  const padY = Math.max(6, Math.round(boxHeight * padYFactor));
+  const x = Math.max(0, Math.floor(x0 - padX));
+  const y = Math.max(0, Math.floor(y0 - padY));
+  return {
+    x,
+    y,
+    width: Math.min(srcWidth - x, Math.ceil(x1 + padX) - x),
+    height: Math.min(srcHeight - y, Math.ceil(y1 + padY) - y),
+  };
+}
+
+// Кроп участка напрямую из исходного фото в выбранном цветовом канале
+// с заданным масштабом (одна интерполяция — без промежуточных канвасов,
+// иначе двойное передискретирование размывает пунктирный шрифт).
+function cropSourceCanvas(image, rect, channel, scale) {
+  let s = scale;
+  if (!Number.isFinite(s) || s <= 0) {
+    s = Math.max(1, Math.min(5, 128 / rect.height));
+    s = Math.min(s, 2200 / rect.width, 480 / rect.height);
+  }
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(rect.width * s));
+  canvas.height = Math.max(1, Math.round(rect.height * s));
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(
+    image,
+    rect.x,
+    rect.y,
+    rect.width,
+    rect.height,
+    0,
+    0,
+    canvas.width,
+    canvas.height
+  );
+  return applyCanvasChannel(canvas, channel);
+}
+
+function collectOcrLines(data) {
+  const lines = [];
+  const pushEntry = (entry, kind) => {
+    if (!entry || !entry.bbox || !String(entry.text || "").trim()) return;
+    const x0 = Number(entry.bbox.x0);
+    const y0 = Number(entry.bbox.y0);
+    const x1 = Number(entry.bbox.x1);
+    const y1 = Number(entry.bbox.y1);
+    if (![x0, y0, x1, y1].every(Number.isFinite) || x1 <= x0 || y1 <= y0) return;
+    lines.push({
+      text: String(entry.text),
+      confidence: Number(entry.confidence) || 0,
+      bbox: { x0, y0, x1, y1 },
+      kind,
+    });
+  };
+  const pushLine = (line) => {
+    pushEntry(line, "line");
+    // Слова дают точный bbox вокруг номера — кроп по ним читается лучше,
+    // чем по широкой строке с соседним текстом.
+    for (const word of line?.words || []) pushEntry(word, "word");
+  };
+
+  const visitBlock = (block) => {
+    if (!block) return;
+    if (Array.isArray(block.paragraphs)) {
+      for (const paragraph of block.paragraphs) {
+        for (const line of paragraph?.lines || []) pushLine(line);
+      }
+    }
+    if (Array.isArray(block.lines)) {
+      for (const line of block.lines) pushLine(line);
+    }
+  };
+
+  if (Array.isArray(data?.lines)) {
+    for (const line of data.lines) pushLine(line);
+  }
+  if (Array.isArray(data?.blocks)) {
+    for (const block of data.blocks) visitBlock(block);
+  }
+  if (!lines.length && Array.isArray(data?.words)) {
+    for (const word of data.words) pushEntry(word, "word");
+  }
+  return lines;
+}
+
+function lineOverlapRatio(a, b) {
+  const x0 = Math.max(a.x0, b.x0);
+  const y0 = Math.max(a.y0, b.y0);
+  const x1 = Math.min(a.x1, b.x1);
+  const y1 = Math.min(a.y1, b.y1);
+  if (x1 <= x0 || y1 <= y0) return 0;
+  const intersection = (x1 - x0) * (y1 - y0);
+  const areaA = Math.max(1, (a.x1 - a.x0) * (a.y1 - a.y0));
+  const areaB = Math.max(1, (b.x1 - b.x0) * (b.y1 - b.y0));
+  return intersection / Math.min(areaA, areaB);
+}
+
+function scoreOcrLine(line) {
+  const text = String(line.text || "");
+  const mapped = text.toUpperCase();
+  const compact = mapped.replace(/[^A-Z0-9]/g, "");
+  if (compact.length < 4 || compact.length > 48) return 0;
+  const letters = (compact.match(/[A-Z]/g) || []).length;
+  const digits = (compact.match(/\d/g) || []).length;
+  if (digits < 2 || letters < 1) return 0;
+  if (line.bbox.y1 - line.bbox.y0 < 6) return 0;
+
+  let score = Math.max(0, Number(line.confidence) || 0);
+  const lineCandidates = findVinCandidates(text, {
+    confidence: line.confidence,
+    bonus: 10,
+    allowCompactFrame: true,
+  });
+  if (lineCandidates.length) score += 60;
+  if (/\d{5,}/.test(compact)) score += 15;
+  if (/VIN|FRAME|КУЗОВ|ШАССИ|РАМА|ИДЕНТИФИКАЦ/i.test(text)) score += 25;
+  if (compact.length >= 8 && compact.length <= 22) score += 10;
+  if (/^[A-Z0-9]{1,10}-[A-Z0-9]{3,10}$/.test(compact)) score += 25;
+  // Похожая на VIN строка: 15–20 символов, буквы и цифры вперемешку
+  // (например, «AIGFED4UBAMA4E8708» — искажённый OCR-ом VIN).
+  if (compact.length >= 15 && compact.length <= 20) {
+    const letters = (compact.match(/[A-Z]/g) || []).length;
+    const lineDigits = (compact.match(/\d/g) || []).length;
+    if (letters >= 5 && letters <= 13 && lineDigits >= 4 && lineDigits <= 11) {
+      score += 50;
+    }
+    // Длинные числовые серии (номер паспорта ТС, номера приказов) — не номер кузова.
+    if (lineDigits > 12) score -= 30;
+  }
+  // Слова с точным bbox предпочтительнее широкой строки при равном содержимом.
+  if (line.kind === "word") score += 15;
+  return score;
+}
+
+function collectCropTargets(passes) {
+  const targets = [];
+  for (const pass of passes) {
+    if (pass.isCrop) continue;
+    for (const line of collectOcrLines(pass.data)) {
+      const score = scoreOcrLine(line);
+      if (!score) continue;
+      const existing = targets.find((item) => lineOverlapRatio(item.line.bbox, line.bbox) > 0.6);
+      if (existing) {
+        if (score > existing.score) {
+          existing.pass = pass;
+          existing.line = line;
+          existing.score = score;
+        }
+        continue;
+      }
+      targets.push({ pass, line, score });
+    }
+  }
+  return targets.sort((a, b) => b.score - a.score);
+}
+
+function mergeOcrCandidates(pool, incoming) {
+  for (const item of incoming) {
+    if (!item?.vin) continue;
+    const index = pool.findIndex((x) => x.kind === item.kind && x.vin === item.vin);
+    if (index === -1) {
+      pool.push({ ...item });
+      continue;
+    }
+    const prev = pool[index];
+    const confidence = Math.max(prev.confidence || 0, item.confidence || 0);
+    if ((item.score || 0) > (prev.score || 0)) {
+      pool[index] = { ...prev, ...item, confidence };
+    } else {
+      prev.confidence = confidence;
+      if (item.checksumValid && !prev.checksumValid) prev.checksumValid = true;
+    }
+  }
+  pool.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (a.kind !== b.kind) return a.kind === "vin" ? -1 : 1;
+    return String(a.vin).localeCompare(String(b.vin));
+  });
+  if (pool.length > 6) pool.length = 6;
+  return pool;
+}
+
+async function recognizeOcrPass(worker, canvas, {
+  psm,
+  source,
+  binary = false,
+  allowCompactFrame = false,
+  bonus = 0,
+  whitelist = OCR_FULL_WHITELIST,
+} = {}) {
+  await worker.setParameters({
+    tessedit_pageseg_mode: psm,
+    tessedit_char_whitelist: whitelist,
+    preserve_interword_spaces: "1",
+  });
+  const result = await worker.recognize(canvas);
+  const data = result?.data || {};
+  const candidates = findVinCandidates(data.text || "", {
+    confidence: data.confidence || 0,
+    bonus,
+    allowCompactFrame,
+  });
+  console.info(`[vehicle-ocr] проход ${source} PSM ${psm}`, {
+    textLength: String(data.text || "").length,
+    confidence: Math.round(Number(data.confidence) || 0),
+    candidates: candidates.map((item) => `${item.vin}:${item.kind}`),
+  });
+  return {
+    result,
+    data,
+    text: String(data.text || ""),
+    candidates,
+    canvas,
+    binary,
+    source,
+    psm,
+  };
+}
+
 function ocrProgressText(message) {
   const progress = Math.round(Math.max(0, Math.min(1, Number(message?.progress) || 0)) * 100);
   switch (message?.status) {
@@ -1356,7 +1989,6 @@ async function handleVehiclePhoto(file) {
     const prepared = prepareVehicleImage(image);
     v.photoUrl = prepared.previewUrl;
     v.photoName = file.name || "photo";
-    const previewUrl = prepared.previewUrl;
     renderVehicle();
     setVehiclePhotoStatus("Загружаем OCR-движок…", "loading");
     ocrProgressHandler = (message) => {
@@ -1364,68 +1996,222 @@ async function handleVehiclePhoto(file) {
       if (text) setVehiclePhotoStatus(text, "loading");
     };
     const worker = await getOcrWorker();
-    const setOcrMode = (psm) =>
-      worker.setParameters({
-        tessedit_pageseg_mode: psm,
-        tessedit_char_whitelist: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-",
-        preserve_interword_spaces: "1",
+
+    const passes = [];
+    let candidates = [];
+    const addPass = (pass) => {
+      passes.push(pass);
+      candidates = mergeOcrCandidates(candidates, pass.candidates);
+    };
+    // Доверенный VIN: валидная контрольная сумма, цифровая серийная часть
+    // (12–17) и известный WMI. Без этих проверок случайные окна из
+    // кириллического текста останавливают пайплайн раньше времени.
+    const isTrustedVin = (item) =>
+      item.kind === "vin" &&
+      item.checksumValid &&
+      ((String(item.vin).slice(12).match(/\d/g) || []).length >= 4) &&
+      isKnownWmi(item.vin);
+    const hasValidVin = () => candidates.some(isTrustedVin);
+
+    // --- Основной проход: обычное серое изображение с нормализованным контрастом ---
+    setVehiclePhotoStatus("Распознаём VIN или Frame на фото…", "loading");
+    const primary = await recognizeOcrPass(worker, prepared.grayCanvas, {
+      psm: "11",
+      source: "gray",
+    });
+    addPass(primary);
+
+    // --- Если валидного VIN по контрольной сумме нет, пробуем high-pass ---
+    if (!hasValidVin()) {
+      setVehiclePhotoStatus("Уточняем распознавание по контрасту…", "loading");
+      const highPass = await recognizeOcrPass(worker, prepared.highPassCanvas, {
+        psm: "11",
+        source: "highpass",
       });
-
-    // --- Основной проход по всему изображению ---
-    setVehiclePhotoStatus("Распознаём VIN на фото…", "loading");
-    await setOcrMode("3");
-    let result = await worker.recognize(prepared.ocrCanvas);
-    let candidates = findVinCandidates(result?.data?.text || "");
-    let pass = "primary";
-
-    // --- Если не нашли валидный VIN, пробуем высокочастотную обработку всего кадра ---
-    if (!candidates.length) {
-      pass = "highpass";
-      console.info("[vehicle-ocr] основной проход не нашёл VIN, пробуем высокочастотную обработку");
-      setVehiclePhotoStatus("Фото сложное — пробуем улучшить контраст…", "loading");
-      const highPassCanvas = buildHighPassCanvas(prepared.grayCanvas, prepared.scale);
-      await setOcrMode("6");
-      result = await worker.recognize(highPassCanvas);
-      candidates = findVinCandidates(result?.data?.text || "");
+      addPass(highPass);
     }
 
-    // --- Дополнительный проход: плотный кроп строки VIN ---
-    if (!candidates.length || !candidates.some(c => c.checksumValid)) {
-      console.info("[vehicle-ocr] пробуем распознать плотный кроп строки VIN");
-      const img = new Image();
-      img.src = previewUrl;
-      await img.decode();
-      const cropCanvas = document.createElement("canvas");
-      const cropCtx = cropCanvas.getContext("2d", { willReadFrequently: true });
-      // Координаты строки VIN на исходном фото (подобраны эмпирически для данного бланка)
-      const cropBox = { x: 215, y: 66, w: 130, h: 18 };
-      const scale = Math.max(1, Math.min(4, 2000 / Math.max(img.width, img.height)));
-      cropCanvas.width = Math.round(cropBox.w * scale);
-      cropCanvas.height = Math.round(cropBox.h * scale);
-      cropCtx.drawImage(img,
-        cropBox.x, cropBox.y, cropBox.w, cropBox.h,
-        0, 0, cropCanvas.width, cropCanvas.height);
-      // Применяем ту же высокочастотную предобработку к кропу
-      const hpCrop = buildHighPassCanvas(cropCanvas, scale);
-      await setOcrMode("7"); // одна строка текста
-      const cropResult = await worker.recognize(hpCrop);
-      const cropCandidates = findVinCandidates(cropResult?.data?.text || "");
-      if (cropCandidates.length) {
-        console.info("[vehicle-ocr] кроп дал кандидатов:", cropCandidates.map(c => c.vin));
-        candidates = cropCandidates;
-        pass = "crop";
+    // --- Блочный проход: собирает строки, которые PSM 11 мог пропустить ---
+    if (!hasValidVin()) {
+      setVehiclePhotoStatus("Ищем номер по строкам…", "loading");
+      const blockPass = await recognizeOcrPass(worker, prepared.grayCanvas, {
+        psm: "6",
+        source: "gray-block",
+      });
+      addPass(blockPass);
+    }
+
+    // --- Если кандидатов совсем нет, пробуем адаптивную бинаризацию ---
+    if (!candidates.length) {
+      setVehiclePhotoStatus("Фото сложное — пробуем контрастную обработку…", "loading");
+      const adaptiveCanvas = buildAdaptiveCanvas(prepared.grayCanvas);
+      const adaptive = await recognizeOcrPass(worker, adaptiveCanvas, {
+        psm: "11",
+        source: "adaptive",
+        binary: true,
+      });
+      addPass(adaptive);
+      if (!candidates.length) {
+        const adaptiveBlock = await recognizeOcrPass(worker, adaptiveCanvas, {
+          psm: "6",
+          source: "adaptive-block",
+          binary: true,
+        });
+        addPass(adaptiveBlock);
+      }
+    }
+
+    // --- Последний fallback для светлого текста на тёмном фоне ---
+    if (!candidates.length) {
+      setVehiclePhotoStatus("Пробуем обработать изображение в инверсии…", "loading");
+      const invertedCanvas = buildInvertedCanvas(prepared.grayCanvas);
+      const inverted = await recognizeOcrPass(worker, invertedCanvas, {
+        psm: "11",
+        source: "inverted",
+      });
+      addPass(inverted);
+    }
+
+    // --- Уточнение по строкам и словам: кроп из исходного фото в лучшем канале ---
+    if (!hasValidVin()) {
+      const cropTargets = collectCropTargets(passes).slice(0, 4);
+      cropLoop: for (let i = 0; i < cropTargets.length; i += 1) {
+        const target = cropTargets[i];
+        setVehiclePhotoStatus(
+          `Уточняем строку с номером… (${i + 1}/${cropTargets.length})`,
+          "loading"
+        );
+        const rect = sourceRectForLine(
+          target.line.bbox,
+          prepared.scale,
+          image.width,
+          image.height,
+          target.line.kind || "line"
+        );
+        const channel = pickBestChannel(image, rect);
+        // Пробный кроп в масштабе 1:1 (для мелких фото — с апскейлом), чтобы
+        // найти границы полосы текста.
+        const probeScale =
+          rect.width < 900 ? Math.max(1, Math.min(5, 900 / rect.width)) : 1;
+        const probe = cropSourceCanvas(image, rect, channel, probeScale);
+        const trimRect = inkTrimRect(probe);
+        let cropRect = rect;
+        if (trimRect) {
+          const inv = rect.width / probe.width;
+          cropRect = {
+            x: Math.max(0, rect.x + trimRect.x * inv),
+            y: Math.max(0, rect.y + trimRect.y * inv),
+            width: Math.min(image.width, trimRect.width * inv),
+            height: Math.min(image.height, trimRect.height * inv),
+          };
+        }
+        // OCR пунктирного шрифта бланков крайне чувствителен к субпиксельному
+        // смещению и масштабу кропа, поэтому пробуем несколько геометрий с
+        // фиксированным разбросом и голосуем кандидатами. Каждый вариант —
+        // один шаг из исходного фото (без цепочки канвасов).
+        const shiftSmall = Math.max(4, Math.round(cropRect.height * 0.1));
+        const shiftBig = Math.max(8, Math.round(cropRect.height * 0.25));
+        const jitterList =
+          target.score >= 100
+            ? [
+                [0, 0, 0, 1.488],
+                [-shiftSmall, -1, -1, 1.5],
+                [-shiftSmall, -1, -1, 1.488],
+                [-shiftBig, 0, 0, 1.488],
+                [0, -1, -1, 1.5],
+                [-shiftSmall, 0, -1, 1.488],
+                [-shiftBig, -1, -1, 1.45],
+                [-shiftSmall, 0, 0, 1.5],
+              ]
+            : [
+                [0, 0, 0, 1.488],
+                [-shiftSmall, -1, -1, 1.488],
+              ];
+        for (const [dx, dy, dh, scaleFactor] of jitterList) {
+          const jitterRect = {
+            x: Math.max(0, cropRect.x + dx),
+            y: Math.max(0, cropRect.y + dy),
+            width: cropRect.width,
+            height: Math.max(
+              12,
+              Math.min(
+                image.height - Math.max(0, cropRect.y + dy),
+                cropRect.height + dh
+              )
+            ),
+          };
+          const jitterScale = Math.max(
+            1,
+            Math.min(
+              3,
+              scaleFactor,
+              2200 / jitterRect.width,
+              480 / jitterRect.height
+            )
+          );
+          const channelCrop = cropSourceCanvas(
+            image,
+            jitterRect,
+            channel,
+            jitterScale
+          );
+          const cropMinSide = Math.min(channelCrop.width, channelCrop.height);
+          const radiusMain = Math.max(
+            16,
+            Math.min(80, Math.round(cropMinSide * 0.47))
+          );
+          const cropPass = await recognizeOcrPass(
+            worker,
+            buildAdaptiveCanvas(channelCrop, { radius: radiusMain, factor: 0.95 }),
+            {
+              psm: "7",
+              source: `crop-${channel}`,
+              binary: true,
+              allowCompactFrame: true,
+              bonus: 15,
+              whitelist: OCR_VIN_WHITELIST,
+            }
+          );
+          addPass({ ...cropPass, isCrop: true });
+          if (hasValidVin()) break cropLoop;
+        }
+        // Базовый кроп без сдвига: обычный и линейный проходы для Frame-номеров
+        // и номеров, которые адаптивная бинаризация не берёт.
+        const baseCrop = cropSourceCanvas(
+          image,
+          cropRect,
+          channel,
+          Math.max(1, Math.min(3, 128 / cropRect.height, 2200 / cropRect.width))
+        );
+        for (const [psm, binary] of [
+          ["7", false],
+          ["13", true],
+        ]) {
+          const basePass = await recognizeOcrPass(worker, baseCrop, {
+            psm,
+            source: `crop-${channel}-${binary ? "adaptive-line" : "plain"}`,
+            binary,
+            allowCompactFrame: true,
+            bonus: 15,
+            whitelist: OCR_VIN_WHITELIST,
+          });
+          addPass({ ...basePass, isCrop: true });
+          if (hasValidVin()) break cropLoop;
+        }
       }
     }
 
     ocrProgressHandler = null;
     console.info("[vehicle-ocr] распознавание завершено", {
-      pass,
-      textLength: result?.data?.text?.length || 0,
-      candidates: candidates.map((item) => `${item.vin}:${item.checksumValid ? "ok" : "check"}`),
+      passes: passes.map((pass) => `${pass.source}:psm${pass.psm}`),
+      textLength: primary?.data?.text?.length || 0,
+      candidates: candidates.map(
+        (item) => `${item.vin}:${item.kind}:${item.kind === "frame" ? "frame" : item.checksumValid ? "ok" : "check"}`
+      ),
     });
     if (!candidates.length) {
       setVehiclePhotoStatus(
-        "Не удалось распознать VIN. Попробуйте фото крупнее и без бликов или введите номер вручную.",
+        "Не удалось распознать VIN или Frame. Попробуйте фото крупнее и без бликов или введите номер вручную.",
         "error"
       );
       return;
@@ -1436,14 +2222,19 @@ async function handleVehiclePhoto(file) {
     if (input) input.value = best.vin;
     updateVehicleInputHint();
     renderVehicleCandidates();
-    if (best.checksumValid) {
+    if (best.kind === "frame") {
+      setVehiclePhotoStatus(
+        `Распознан Frame ${best.vin}. Проверьте номер и сохраните.`,
+        ""
+      );
+    } else if (best.checksumValid) {
       setVehiclePhotoStatus(
         `Распознан VIN ${best.vin}. Проверьте номер и сохраните.`,
         ""
       );
     } else {
       setVehiclePhotoStatus(
-        `Найдено: ${best.vin}. Контрольный символ не совпал — проверьте номер перед сохранением.`,
+        `Найдено: ${best.vin}. Контрольный символ не совпал или не используется для этого VIN — проверьте номер перед сохранением.`,
         "error"
       );
     }
@@ -1631,7 +2422,8 @@ function bindEvents() {
   $("#drawer-overlay").addEventListener("click", closeCart);
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
-    if (!$("#vehicle-overlay").hidden) closeVehicle();
+    if (!$("#vehicle-cam-overlay").hidden) stopVehicleCamera();
+    else if (!$("#vehicle-overlay").hidden) closeVehicle();
     else if (!$("#auth-overlay").hidden) closeAuth();
     else if (!$("#cart-drawer").hidden) closeCart();
   });
@@ -1650,10 +2442,15 @@ function bindEvents() {
     if (state.vehicle.ocrBusy) return;
     $("#vehicle-gallery-input")?.click();
   });
-  $("#vehicle-camera-btn").addEventListener("click", () => {
+  $("#vehicle-camera-btn").addEventListener("click", async () => {
     if (state.vehicle.ocrBusy) return;
-    $("#vehicle-camera-input")?.click();
+    // Сначала пробуем кастомный видоискатель, при недоступности — нативная камера
+    const opened = await openVehicleCamera();
+    if (!opened) $("#vehicle-camera-input")?.click();
   });
+  $("#vehicle-cam-shot").addEventListener("click", shootVehicleCamera);
+  $("#vehicle-cam-cancel").addEventListener("click", stopVehicleCamera);
+  $("#vehicle-cam-close").addEventListener("click", stopVehicleCamera);
   document.querySelectorAll(".vehicle-photo-file").forEach((input) => {
     input.addEventListener("change", async (e) => {
       const file = e.currentTarget.files && e.currentTarget.files[0];

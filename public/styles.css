@@ -1192,3 +1192,123 @@ body.chat-page-body .topbar {
   .assistant-panel.is-empty #assistant-form { margin: 12px 0 0; }
   .assistant-hint { display: none; }
 }
+
+/* --- Кастомный видоискатель камеры для съёмки VIN --- */
+.cam-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: grid;
+  place-items: center;
+  padding: 12px;
+  background: rgba(10, 14, 20, 0.92);
+}
+.cam-scene {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(480px, 100%);
+}
+.cam-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.cam-title {
+  font-size: 16px;
+  font-weight: 600;
+  color: #fff;
+}
+.cam-close { color: #fff; }
+.cam-viewport {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 14px;
+  overflow: hidden;
+  background: #000;
+}
+.cam-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.cam-guide {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  pointer-events: none;
+}
+.cam-frame {
+  position: relative;
+  width: min(86%, 420px);
+  height: 34%;
+  border-radius: 10px;
+  box-shadow: 0 0 0 9999px rgba(10, 14, 20, 0.45);
+}
+/* уголки рамки */
+.cam-frame::before,
+.cam-frame::after {
+  content: "";
+  position: absolute;
+  width: 26px;
+  height: 26px;
+  border: 3px solid #fff;
+  border-radius: 4px;
+}
+.cam-frame::before {
+  top: -2px;
+  left: -2px;
+  border-right: none;
+  border-bottom: none;
+}
+.cam-frame::after {
+  bottom: -2px;
+  right: -2px;
+  border-left: none;
+  border-top: none;
+}
+.cam-hint {
+  margin: 0;
+  padding: 0 16px;
+  text-align: center;
+  font-size: 13px;
+  line-height: 1.4;
+  color: #fff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+}
+.cam-flash {
+  position: absolute;
+  inset: 0;
+  background: #fff;
+  opacity: 0;
+  pointer-events: none;
+}
+.cam-flash.is-active { animation: cam-flash 0.35s ease-out; }
+@keyframes cam-flash {
+  0% { opacity: 0.8; }
+  100% { opacity: 0; }
+}
+.cam-status {
+  margin: 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.85);
+  text-align: center;
+}
+.cam-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+}
+@media (max-width: 480px) {
+  .cam-overlay { padding: 8px; }
+  .cam-viewport { aspect-ratio: 3 / 4; }
+  .cam-frame { width: 88%; height: 26%; }
+}

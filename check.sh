@@ -8,9 +8,8 @@ if curl -fsS --max-time 4 "http://127.0.0.1:${PORT}/api/health" >/dev/null 2>&1;
   exit 0
 fi
 
-if [ -f "$APP_DIR/app.pid" ]; then
-  kill "$(cat "$APP_DIR/app.pid")" 2>/dev/null || true
+if pgrep -f "$APP_DIR/server.js" >/dev/null 2>&1; then
+  pgrep -f "$APP_DIR/server.js" | xargs -r kill 2>/dev/null || true
 fi
-pkill -f "$APP_DIR/server.js" 2>/dev/null || true
 sleep 1
 "$APP_DIR/run.sh"
