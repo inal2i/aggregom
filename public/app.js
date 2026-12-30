@@ -2,6 +2,7 @@ import {
   findVinCandidates,
   validateVehicleId,
   isKnownWmi,
+  isDocTitleLine,
 } from "./vin.js";
 
 const state = {
@@ -1805,6 +1806,9 @@ function lineOverlapRatio(a, b) {
 
 function scoreOcrLine(line) {
   const text = String(line.text || "");
+  // Заголовки бланков не могут быть строкой с номером — иначе мусорные
+  // «VIN-подобные» окна выигрывают отбор кропов.
+  if (isDocTitleLine(text)) return 0;
   const mapped = text.toUpperCase();
   const compact = mapped.replace(/[^A-Z0-9]/g, "");
   if (compact.length < 4 || compact.length > 48) return 0;
@@ -1862,29 +1866,62 @@ function collectCropTargets(passes) {
   return targets.sort((a, b) => b.score - a.score);
 }
 
+// Ищет слова-метки «VIN». Метка печатается обычным шрифтом и читается даже
+// тогда, когда сам номер пунктирным шрифтом не берётся — по её bbox можно
+// найти строку с номером и кропнуть её из исходного фото.
+function collectLabelTargets(passes) {
+  const targets = [];
+  for (const pass of passes) {
+    if (pass.isCrop) continue;
+    for (const line of collectOcrLines(pass.data)) {
+      if (line.kind !== "word") continue;
+      const compact = String(line.text || "").toUpperCase().replace(/[^A-Z]/g, "");
+      if (compact.length < 3 || compact.length > 6) continue;
+      if (!/VIN/.test(compact)) continue;
+      const existing = targets.find((item) => lineOverlapRatio(item.bbox, line.bbox) > 0.6);
+      if (!existing) targets.push({ pass, bbox: line.bbox });
+    }
+  }
+  return targets;
+}
+
 function mergeOcrCandidates(pool, incoming) {
   for (const item of incoming) {
     if (!item?.vin) continue;
     const index = pool.findIndex((x) => x.kind === item.kind && x.vin === item.vin);
     if (index === -1) {
-      pool.push({ ...item });
+      pool.push({ ...item, hits: 1, baseScore: item.score || 0 });
       continue;
     }
     const prev = pool[index];
+    // Один и тот же номер, найденный в разных проходах/геометриях кропа —
+    // сильный сигнал: голоса учитываются бонусом к итоговому ранжированию.
+    prev.hits = (prev.hits || 1) + 1;
     const confidence = Math.max(prev.confidence || 0, item.confidence || 0);
-    if ((item.score || 0) > (prev.score || 0)) {
-      pool[index] = { ...prev, ...item, confidence };
+    if ((item.score || 0) > (prev.baseScore || 0)) {
+      const { score, ...rest } = item;
+      Object.assign(prev, rest);
+      prev.baseScore = score || 0;
     } else {
-      prev.confidence = confidence;
       if (item.checksumValid && !prev.checksumValid) prev.checksumValid = true;
+      if (item.exact) prev.exact = true;
     }
+    prev.confidence = confidence;
+  }
+  // Итоговый балл = лучший балл прохода + мягкий бонус за поддержку другими
+  // проходами. Систематические ошибки OCR повторяются от геометрии к геометрии
+  // и «голосуются» так же, как истинный номер, поэтому бонус не должен
+  // перевешивать различия качества чтения.
+  for (const item of pool) {
+    item.score = (item.baseScore || item.score || 0) + Math.min((item.hits || 1) - 1, 2) * 10;
   }
   pool.sort((a, b) => {
     if (b.score !== a.score) return b.score - a.score;
+    if ((b.hits || 1) !== (a.hits || 1)) return (b.hits || 1) - (a.hits || 1);
     if (a.kind !== b.kind) return a.kind === "vin" ? -1 : 1;
     return String(a.vin).localeCompare(String(b.vin));
   });
-  if (pool.length > 6) pool.length = 6;
+  if (pool.length > 10) pool.length = 10;
   return pool;
 }
 
@@ -1901,7 +1938,7 @@ async function recognizeOcrPass(worker, canvas, {
     tessedit_char_whitelist: whitelist,
     preserve_interword_spaces: "1",
   });
-  const result = await worker.recognize(canvas);
+  const result = await worker.recognize(canvas, {}, { text: true, blocks: true });
   const data = result?.data || {};
   const candidates = findVinCandidates(data.text || "", {
     confidence: data.confidence || 0,
@@ -1912,6 +1949,9 @@ async function recognizeOcrPass(worker, canvas, {
     textLength: String(data.text || "").length,
     confidence: Math.round(Number(data.confidence) || 0),
     candidates: candidates.map((item) => `${item.vin}:${item.kind}`),
+    // Для кроп-проходов логируем текст: по нему отлаживают, какие геометрии
+    // кропа читают пунктирный шрифт бланка без ошибок.
+    textPreview: binary ? String(data.text || "").trim().slice(0, 80) : undefined,
   });
   return {
     result,
@@ -2012,6 +2052,11 @@ async function handleVehiclePhoto(file) {
       ((String(item.vin).slice(12).match(/\d/g) || []).length >= 4) &&
       isKnownWmi(item.vin);
     const hasValidVin = () => candidates.some(isTrustedVin);
+    // Достаточно доказательств: доверенный VIN либо прочитан «как есть» без
+    // правок, либо его нашли минимум два независимых прохода. Иначе единичное
+    // чтение пунктирного шрифта часто «проходит» контрольную сумму по ошибке.
+    const strongVin = () =>
+      candidates.some((item) => isTrustedVin(item) && ((item.hits || 1) >= 2 || item.exact));
 
     // --- Основной проход: обычное серое изображение с нормализованным контрастом ---
     setVehiclePhotoStatus("Распознаём VIN или Frame на фото…", "loading");
@@ -2039,6 +2084,17 @@ async function handleVehiclePhoto(file) {
         source: "gray-block",
       });
       addPass(blockPass);
+    }
+
+    // --- Проход с анализом вёрстки (PSM 4): находит строки VIN, которые
+    // пропускают PSM 11 и PSM 6 на фото документов с плотной сеткой бланка ---
+    if (!hasValidVin()) {
+      setVehiclePhotoStatus("Ищем номер по вёрстке документа…", "loading");
+      const layoutPass = await recognizeOcrPass(worker, prepared.grayCanvas, {
+        psm: "4",
+        source: "gray-layout",
+      });
+      addPass(layoutPass);
     }
 
     // --- Если кандидатов совсем нет, пробуем адаптивную бинаризацию ---
@@ -2073,9 +2129,122 @@ async function handleVehiclePhoto(file) {
     }
 
     // --- Уточнение по строкам и словам: кроп из исходного фото в лучшем канале ---
+    const tryCropRect = async (rect, { full = false } = {}) => {
+      const channel = pickBestChannel(image, rect);
+      // Пробный кроп в масштабе 1:1 (для мелких фото — с апскейлом), чтобы
+      // найти границы полосы текста.
+      const probeScale =
+        rect.width < 900 ? Math.max(1, Math.min(5, 900 / rect.width)) : 1;
+      const probe = cropSourceCanvas(image, rect, channel, probeScale);
+      const trimRect = inkTrimRect(probe);
+      let cropRect = rect;
+      if (trimRect) {
+        const inv = rect.width / probe.width;
+        cropRect = {
+          x: Math.max(0, rect.x + trimRect.x * inv),
+          y: Math.max(0, rect.y + trimRect.y * inv),
+          width: Math.min(image.width, trimRect.width * inv),
+          height: Math.min(image.height, trimRect.height * inv),
+        };
+      }
+      // OCR пунктирного шрифта бланков крайне чувствителен к субпиксельному
+      // смещению и масштабу кропа, поэтому пробуем несколько геометрий с
+      // фиксированным разбросом и голосуем кандидатами. Каждый вариант —
+      // один шаг из исходного фото (без цепочки канвасов).
+      const shiftSmall = Math.max(4, Math.round(cropRect.height * 0.1));
+      const shiftBig = Math.max(8, Math.round(cropRect.height * 0.25));
+      const jitterList = full
+        ? [
+            [0, 0, 0, 1.488],
+            [-shiftSmall, -1, -1, 1.5],
+            [-shiftSmall, -1, -1, 1.488],
+            [-shiftBig, 0, 0, 1.488],
+            [0, -1, -1, 1.5],
+            [-shiftSmall, 0, -1, 1.488],
+            [-shiftBig, -1, -1, 1.45],
+            [-shiftSmall, 0, 0, 1.5],
+          ]
+        : [
+            [0, 0, 0, 1.488],
+            [-shiftSmall, -1, -1, 1.488],
+          ];
+      for (const [dx, dy, dh, scaleFactor] of jitterList) {
+        const jitterRect = {
+          x: Math.max(0, cropRect.x + dx),
+          y: Math.max(0, cropRect.y + dy),
+          width: cropRect.width,
+          height: Math.max(
+            12,
+            Math.min(
+              image.height - Math.max(0, cropRect.y + dy),
+              cropRect.height + dh
+            )
+          ),
+        };
+        const jitterScale = Math.max(
+          1,
+          Math.min(
+            3,
+            scaleFactor,
+            2200 / jitterRect.width,
+            480 / jitterRect.height
+          )
+        );
+        const channelCrop = cropSourceCanvas(
+          image,
+          jitterRect,
+          channel,
+          jitterScale
+        );
+        const cropMinSide = Math.min(channelCrop.width, channelCrop.height);
+        const radiusMain = Math.max(
+          16,
+          Math.min(80, Math.round(cropMinSide * 0.47))
+        );
+        const cropPass = await recognizeOcrPass(
+          worker,
+          buildAdaptiveCanvas(channelCrop, { radius: radiusMain, factor: 0.95 }),
+          {
+            psm: "7",
+            source: `crop-${channel}`,
+            binary: true,
+            allowCompactFrame: true,
+            bonus: 15,
+            whitelist: OCR_VIN_WHITELIST,
+          }
+        );
+        addPass({ ...cropPass, isCrop: true });
+        if (strongVin()) return true;
+      }
+      // Базовый кроп без сдвига: обычный и линейный проходы для Frame-номеров
+      // и номеров, которые адаптивная бинаризация не берёт.
+      const baseCrop = cropSourceCanvas(
+        image,
+        cropRect,
+        channel,
+        Math.max(1, Math.min(3, 128 / cropRect.height, 2200 / cropRect.width))
+      );
+      for (const [psm, binary] of [
+        ["7", false],
+        ["13", true],
+      ]) {
+        const basePass = await recognizeOcrPass(worker, baseCrop, {
+          psm,
+          source: `crop-${channel}-${binary ? "adaptive-line" : "plain"}`,
+          binary,
+          allowCompactFrame: true,
+          bonus: 15,
+          whitelist: OCR_VIN_WHITELIST,
+        });
+        addPass({ ...basePass, isCrop: true });
+        if (strongVin()) return true;
+      }
+      return false;
+    };
+
     if (!hasValidVin()) {
       const cropTargets = collectCropTargets(passes).slice(0, 4);
-      cropLoop: for (let i = 0; i < cropTargets.length; i += 1) {
+      for (let i = 0; i < cropTargets.length; i += 1) {
         const target = cropTargets[i];
         setVehiclePhotoStatus(
           `Уточняем строку с номером… (${i + 1}/${cropTargets.length})`,
@@ -2088,116 +2257,90 @@ async function handleVehiclePhoto(file) {
           image.height,
           target.line.kind || "line"
         );
-        const channel = pickBestChannel(image, rect);
-        // Пробный кроп в масштабе 1:1 (для мелких фото — с апскейлом), чтобы
-        // найти границы полосы текста.
-        const probeScale =
-          rect.width < 900 ? Math.max(1, Math.min(5, 900 / rect.width)) : 1;
-        const probe = cropSourceCanvas(image, rect, channel, probeScale);
-        const trimRect = inkTrimRect(probe);
-        let cropRect = rect;
-        if (trimRect) {
-          const inv = rect.width / probe.width;
-          cropRect = {
-            x: Math.max(0, rect.x + trimRect.x * inv),
-            y: Math.max(0, rect.y + trimRect.y * inv),
-            width: Math.min(image.width, trimRect.width * inv),
-            height: Math.min(image.height, trimRect.height * inv),
-          };
-        }
-        // OCR пунктирного шрифта бланков крайне чувствителен к субпиксельному
-        // смещению и масштабу кропа, поэтому пробуем несколько геометрий с
-        // фиксированным разбросом и голосуем кандидатами. Каждый вариант —
-        // один шаг из исходного фото (без цепочки канвасов).
-        const shiftSmall = Math.max(4, Math.round(cropRect.height * 0.1));
-        const shiftBig = Math.max(8, Math.round(cropRect.height * 0.25));
-        const jitterList =
-          target.score >= 100
-            ? [
-                [0, 0, 0, 1.488],
-                [-shiftSmall, -1, -1, 1.5],
-                [-shiftSmall, -1, -1, 1.488],
-                [-shiftBig, 0, 0, 1.488],
-                [0, -1, -1, 1.5],
-                [-shiftSmall, 0, -1, 1.488],
-                [-shiftBig, -1, -1, 1.45],
-                [-shiftSmall, 0, 0, 1.5],
-              ]
-            : [
-                [0, 0, 0, 1.488],
-                [-shiftSmall, -1, -1, 1.488],
-              ];
-        for (const [dx, dy, dh, scaleFactor] of jitterList) {
-          const jitterRect = {
-            x: Math.max(0, cropRect.x + dx),
-            y: Math.max(0, cropRect.y + dy),
-            width: cropRect.width,
-            height: Math.max(
-              12,
-              Math.min(
-                image.height - Math.max(0, cropRect.y + dy),
-                cropRect.height + dh
-              )
-            ),
-          };
-          const jitterScale = Math.max(
-            1,
-            Math.min(
-              3,
-              scaleFactor,
-              2200 / jitterRect.width,
-              480 / jitterRect.height
-            )
-          );
-          const channelCrop = cropSourceCanvas(
-            image,
-            jitterRect,
-            channel,
-            jitterScale
-          );
-          const cropMinSide = Math.min(channelCrop.width, channelCrop.height);
-          const radiusMain = Math.max(
-            16,
-            Math.min(80, Math.round(cropMinSide * 0.47))
-          );
-          const cropPass = await recognizeOcrPass(
-            worker,
-            buildAdaptiveCanvas(channelCrop, { radius: radiusMain, factor: 0.95 }),
-            {
-              psm: "7",
-              source: `crop-${channel}`,
-              binary: true,
-              allowCompactFrame: true,
-              bonus: 15,
-              whitelist: OCR_VIN_WHITELIST,
-            }
-          );
-          addPass({ ...cropPass, isCrop: true });
-          if (hasValidVin()) break cropLoop;
-        }
-        // Базовый кроп без сдвига: обычный и линейный проходы для Frame-номеров
-        // и номеров, которые адаптивная бинаризация не берёт.
-        const baseCrop = cropSourceCanvas(
-          image,
-          cropRect,
-          channel,
-          Math.max(1, Math.min(3, 128 / cropRect.height, 2200 / cropRect.width))
+        if (await tryCropRect(rect, { full: target.score >= 100 })) break;
+      }
+    }
+
+    // --- Целевой кроп по метке «VIN»: метка печатается обычным шрифтом и
+    // читается даже тогда, когда сам номер пунктирным шрифтом не берётся.
+    // Кропаем строку справа от метки и строку под ней — на бланке СТС номер
+    // печатается рядом с меткой или строкой ниже.
+    if (!strongVin()) {
+      const labelTargets = collectLabelTargets(passes).slice(0, 3);
+      for (let i = 0; i < labelTargets.length; i += 1) {
+        setVehiclePhotoStatus(
+          `Ищем номер по метке VIN… (${i + 1}/${labelTargets.length})`,
+          "loading"
         );
-        for (const [psm, binary] of [
-          ["7", false],
-          ["13", true],
-        ]) {
-          const basePass = await recognizeOcrPass(worker, baseCrop, {
-            psm,
-            source: `crop-${channel}-${binary ? "adaptive-line" : "plain"}`,
-            binary,
-            allowCompactFrame: true,
-            bonus: 15,
-            whitelist: OCR_VIN_WHITELIST,
-          });
-          addPass({ ...basePass, isCrop: true });
-          if (hasValidVin()) break cropLoop;
+        const labelRect = sourceRectForLine(
+          labelTargets[i].bbox,
+          prepared.scale,
+          image.width,
+          image.height,
+          "word"
+        );
+        const h = Math.max(12, labelRect.height);
+        // Широкий регион вокруг метки: номер печатается справа от метки,
+        // строкой ниже или левее (в российских СТС подпись занимает две
+        // строки, а номер выровнен по левому краю колонки), и при наклонной
+        // съёмке жёсткая геометрия промахивается. Регион перекрывает все
+        // расклады, строки внутри него находит повторный OCR (PSM 6), и
+        // каждую строку-кандидат уточняет точечный кроп.
+        const region = {
+          x: labelRect.x - Math.round(h * 9),
+          y: labelRect.y - Math.round(h * 1.2),
+          width: Math.round(h * 20),
+          height: Math.round(h * 3.6),
+        };
+        region.x = Math.max(0, region.x);
+        region.y = Math.max(0, region.y);
+        region.width = Math.min(region.width, image.width - region.x);
+        region.height = Math.min(region.height, image.height - region.y);
+        if (region.width < 40 || region.height < 24) continue;
+        const regionChannel = pickBestChannel(image, region);
+        const regionScale = Math.max(
+          1,
+          Math.min(3, 2200 / region.width, 480 / region.height)
+        );
+        const regionCanvas = cropSourceCanvas(
+          image,
+          region,
+          regionChannel,
+          regionScale
+        );
+        const regionPass = await recognizeOcrPass(worker, regionCanvas, {
+          psm: "6",
+          source: "vin-label-region",
+          bonus: 15,
+          allowCompactFrame: true,
+          whitelist: OCR_FULL_WHITELIST,
+        });
+        addPass(regionPass);
+        if (strongVin()) break;
+        const lineTargets = collectCropTargets([regionPass]).slice(0, 3);
+        let done = false;
+        for (const target of lineTargets) {
+          const bb = target.line.bbox;
+          const rect = {
+            x: region.x + Math.floor(bb.x0 / regionScale),
+            y: region.y + Math.floor(bb.y0 / regionScale),
+            width: Math.ceil((bb.x1 - bb.x0) / regionScale),
+            height: Math.ceil((bb.y1 - bb.y0) / regionScale),
+          };
+          rect.width = Math.max(
+            24,
+            Math.min(rect.width, image.width - Math.max(0, rect.x))
+          );
+          rect.height = Math.max(
+            12,
+            Math.min(rect.height, image.height - Math.max(0, rect.y))
+          );
+          if (await tryCropRect(rect, { full: true })) {
+            done = true;
+            break;
+          }
         }
+        if (done || strongVin()) break;
       }
     }
 
@@ -2216,8 +2359,11 @@ async function handleVehiclePhoto(file) {
       );
       return;
     }
-    v.candidates = candidates;
-    const best = candidates[0];
+    // Доверенный VIN (контрольная сумма + известный WMI + цифровая серийная
+    // часть) приоритетнее кандидата с формально большим баллом: одиночные
+    // «валидные» фейки из мусорных строк обгонять не должны.
+    const best = candidates.find(isTrustedVin) || candidates[0];
+    v.candidates = candidates.slice(0, 6);
     const input = $("#vehicle-vin");
     if (input) input.value = best.vin;
     updateVehicleInputHint();
@@ -2227,9 +2373,14 @@ async function handleVehiclePhoto(file) {
         `Распознан Frame ${best.vin}. Проверьте номер и сохраните.`,
         ""
       );
-    } else if (best.checksumValid) {
+    } else if (best.checksumValid && isTrustedVin(best)) {
       setVehiclePhotoStatus(
         `Распознан VIN ${best.vin}. Проверьте номер и сохраните.`,
+        ""
+      );
+    } else if (best.checksumValid) {
+      setVehiclePhotoStatus(
+        `Найдено: ${best.vin}. Контрольная сумма сошлась, но производитель незнаком — сверьте номер с документом перед сохранением.`,
         ""
       );
     } else {
@@ -2438,27 +2589,14 @@ function bindEvents() {
     updateVehicleInputHint();
     renderVehicleCandidates();
   });
-  $("#vehicle-gallery-btn").addEventListener("click", () => {
-    if (state.vehicle.ocrBusy) return;
-    $("#vehicle-gallery-input")?.click();
-  });
   $("#vehicle-camera-btn").addEventListener("click", async () => {
     if (state.vehicle.ocrBusy) return;
-    // Сначала пробуем кастомный видоискатель, при недоступности — нативная камера
     const opened = await openVehicleCamera();
-    if (!opened) $("#vehicle-camera-input")?.click();
+    if (!opened) toast("Камера недоступна — введите VIN или Frame-номер вручную");
   });
   $("#vehicle-cam-shot").addEventListener("click", shootVehicleCamera);
   $("#vehicle-cam-cancel").addEventListener("click", stopVehicleCamera);
   $("#vehicle-cam-close").addEventListener("click", stopVehicleCamera);
-  document.querySelectorAll(".vehicle-photo-file").forEach((input) => {
-    input.addEventListener("change", async (e) => {
-      const file = e.currentTarget.files && e.currentTarget.files[0];
-      if (!file) return;
-      await handleVehiclePhoto(file);
-      e.currentTarget.value = "";
-    });
-  });
   $("#vehicle-photo-clear").addEventListener("click", clearVehiclePhoto);
   $("#vehicle-clear").addEventListener("click", clearVehicleSettings);
   $("#vehicle-candidates").addEventListener("click", (e) => {

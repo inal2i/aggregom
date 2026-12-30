@@ -85,30 +85,41 @@ const KNOWN_WMIS = new Set([
 
 // Пары символов, которые OCR стабильно путает (A/4, S/5, B/8, Z/2, G/6, D/0, L/1, T/7).
 // Обе стороны допустимы в VIN, поэтому исправление принимается только когда
-// контрольная сумма VIN после замены становится валидной.
+// контрольная сумма VIN после замены становится валидной. У части символов
+// несколько «двойников» (E читается как F или 6, S — как 5 или 8, 8 — как B или S).
 const OCR_CONFUSABLES = {
-  A: "4",
-  4: "A",
-  B: "8",
-  8: "B",
-  S: "5",
-  5: "S",
-  Z: "2",
-  2: "Z",
-  G: "6",
-  6: "G",
-  D: "0",
-  0: "D",
-  L: "1",
-  1: "L",
-  T: "7",
-  7: "T",
-  E: "F",
-  F: "E",
+  A: ["4"],
+  4: ["A"],
+  B: ["8"],
+  8: ["B", "S"],
+  S: ["5", "8"],
+  5: ["S"],
+  Z: ["2"],
+  2: ["Z"],
+  G: ["6"],
+  6: ["G", "E"],
+  D: ["0"],
+  0: ["D"],
+  L: ["1"],
+  1: ["L"],
+  T: ["7"],
+  7: ["T"],
+  E: ["F", "6"],
+  F: ["E"],
 };
 
 const VIN_LABEL_RE = /VIN|ИДЕНТИФИКАЦ|НОМЕР\s+КУЗОВА|КУЗОВНОЙ/i;
 const FRAME_LABEL_RE = /FRAME|КУЗОВ|ШАССИ|РАМА|НОМЕР\s+КУЗОВА/i;
+// Заголовки бланков («СВИДЕТЕЛЬСТВО О РЕГИСТРАЦИИ ТС», «CERTIFICAT D'IMMATRICULATION»,
+// «РОССИЙСКАЯ ФЕДЕРАЦИЯ») порождают окна, похожие на VIN, у которых замена двух
+// «путаных» символов случайно проходит контрольную сумму. Такие строки не считаем
+// носителями номера.
+const DOC_TITLE_RE =
+  /CERTIFICAT|IMMATRIC|REGISTRATION|СВИДЕТЕЛЬСТВ|РЕГИСТРАЦ|РОССИЙСК|ФЕДЕРАЦ/;
+
+export function isDocTitleLine(text) {
+  return DOC_TITLE_RE.test(String(text ?? ""));
+}
 const VIN_TOKEN_WINDOW_LIMIT = 80;
 
 export function normalizeVin(value) {
@@ -203,11 +214,19 @@ function forceOcrChars(windowText) {
   return out;
 }
 
-// Перебирает одно- и двухсимвольные замены «похожих» символов в окне и оставляет
-// только те варианты, которые проходят формат VIN и контрольную сумму.
-function confusableVariants(rawWindow) {
+// Цифровые «двойники» букв — для структурной нормализации серийной части:
+// у легковых VIN позиции 12–17 почти всегда цифровые, поэтому буква там —
+// почти наверняка ошибка OCR.
+function digitAlternates(ch) {
+  return (OCR_CONFUSABLES[ch] || []).filter((a) => a >= "0" && a <= "9");
+}
+
+// Перебирает одно- и двухсимвольные замены «похожих» символов в окне (у символа
+// может быть несколько двойников) и оставляет только те варианты, которые
+// проходят формат VIN и контрольную сумму.
+function confusableVariants(rawWindow, deletions = 0) {
   const base = forceOcrChars(rawWindow);
-  const out = [{ vin: base, corrected: false, distance: 0 }];
+  const out = [{ vin: base, corrected: false, distance: deletions }];
   if (!VIN_RE.test(base)) return out;
   // Если оригинал уже проходит контрольную сумму — не переписываем его «похожими» символами.
   if (vinChecksum(base).valid) return out;
@@ -219,24 +238,77 @@ function confusableVariants(rawWindow) {
   const seen = new Set([base]);
   const tryChanges = (changes) => {
     const chars = base.split("");
-    for (const index of changes) chars[index] = OCR_CONFUSABLES[chars[index]];
+    for (const [index, alternate] of changes) chars[index] = alternate;
     const variant = chars.join("");
     if (seen.has(variant) || !VIN_RE.test(variant) || !vinChecksum(variant).valid) return;
     seen.add(variant);
-    out.push({ vin: variant, corrected: true, distance: changes.length });
+    out.push({ vin: variant, corrected: true, distance: changes.length + deletions });
   };
 
-  for (let i = 0; i < positions.length; i += 1) {
-    tryChanges([positions[i]]);
+  for (const i of positions) {
+    for (const alternate of OCR_CONFUSABLES[base[i]]) {
+      tryChanges([[i, alternate]]);
+    }
   }
   // Две путаницы подряд встречаются достаточно часто (например, 1/L и 0/D),
   // но полный перебор троек уже даёт слишком много ложных checksum-кандидатов.
   for (let i = 0; i < positions.length; i += 1) {
     for (let j = i + 1; j < positions.length; j += 1) {
-      tryChanges([positions[i], positions[j]]);
+      for (const a of OCR_CONFUSABLES[base[positions[i]]]) {
+        for (const b of OCR_CONFUSABLES[base[positions[j]]]) {
+          tryChanges([[positions[i], a], [positions[j], b]]);
+        }
+      }
     }
   }
   return out;
+}
+
+// Структурная нормализация: в серийной части (позиции 12–17) буквы-двойники
+// переводим в цифры и оставляем варианты, прошедшие контрольную сумму.
+// Такой детерминированный проход находит номер, когда «свободный» перебор
+// замен не дотягивается (например, вставка лишнего символа + две путаницы).
+function serialVariants(rawWindow, deletions = 0) {
+  const base = forceOcrChars(rawWindow);
+  if (!VIN_RE.test(base) || vinChecksum(base).valid) return [];
+  const seen = new Set([base]);
+  const serialStart = 11;
+  const options = [];
+  for (let i = serialStart; i < base.length; i += 1) {
+    const alts = digitAlternates(base[i]);
+    options.push(alts.length ? alts : [base[i]]);
+  }
+  const out = [];
+  const total = options.reduce((acc, list) => acc * list.length, 1);
+  if (total > 64) return out;
+  for (let mask = 1; mask < total; mask += 1) {
+    let rest = mask;
+    const chars = base.split("");
+    let changed = 0;
+    for (let i = options.length - 1; i >= 0; i -= 1) {
+      const list = options[i];
+      const pick = rest % list.length;
+      rest = Math.floor(rest / list.length);
+      if (list[pick] !== base[serialStart + i]) {
+        chars[serialStart + i] = list[pick];
+        changed += 1;
+      }
+    }
+    const variant = chars.join("");
+    if (seen.has(variant) || !changed || !vinChecksum(variant).valid) continue;
+    seen.add(variant);
+    out.push({ vin: variant, corrected: true, distance: changed + deletions });
+  }
+  return out;
+}
+
+function variantsOf(rawWindow, deletions) {
+  const map = new Map();
+  for (const entry of [...confusableVariants(rawWindow, deletions), ...serialVariants(rawWindow, deletions)]) {
+    const prev = map.get(entry.vin);
+    if (!prev || entry.distance < prev.distance) map.set(entry.vin, entry);
+  }
+  return [...map.values()];
 }
 
 function confidenceBonus(confidence) {
@@ -245,23 +317,29 @@ function confidenceBonus(confidence) {
   return Math.round(Math.max(0, Math.min(100, value)) * 0.12);
 }
 
-function makeVinCandidates(rawWindow, { bonus = 0, confidence = 0 } = {}) {
+function makeVinCandidates(rawWindow, { bonus = 0, confidence = 0, deletions = 0 } = {}) {
   const out = [];
   const original = String(rawWindow ?? "");
-  for (const { vin, corrected, distance } of confusableVariants(original)) {
+  for (const { vin, corrected, distance } of variantsOf(original, deletions)) {
     const letters = (vin.match(/[A-Z]/g) || []).length;
     const digits = (vin.match(/\d/g) || []).length;
     if (letters < 1 || digits < 2) continue;
     const checksum = vinChecksum(vin);
     let score = checksum.valid ? 100 : 0;
     score += 60 + bonus + confidenceBonus(confidence);
+    // Вставленные OCR-ом лишние символы: чем больше удалений, тем менее
+    // достоверно чтение (двойная вставка — почти всегда двойная ошибка).
+    if (deletions === 1) score -= 8;
+    else if (deletions >= 2) score -= 14;
     // Серийная часть настоящих VIN (12–17) почти всегда цифровая и без букв,
     // а WMI — зарегистрированный код производителя. Окна из переведённого
     // кириллического текста штрафуем и не поднимаем бонусом WMI.
-    const tail = vin.slice(12);
+    const tail = vin.slice(11);
     const tailDigits = (tail.match(/\d/g) || []).length;
     if (tailDigits < 4) score -= 45;
-    if (/[A-Z]/.test(tail)) score -= 35;
+    if (/[A-Z]/.test(vin.slice(12))) score -= 35;
+    // Первый символ серийной части (12-я позиция) — почти всегда цифра.
+    if (/[A-Z]/.test(vin[11])) score -= 15;
     if (KNOWN_WMIS.has(vin.slice(0, 3))) score += 45;
     if (!/[IOQ]/.test(original)) score += 2;
     if (corrected) score += Math.max(2, 8 - (distance - 1) * 3);
@@ -269,6 +347,8 @@ function makeVinCandidates(rawWindow, { bonus = 0, confidence = 0 } = {}) {
       vin,
       kind: "vin",
       checksumValid: checksum.valid,
+      // Кандидат прочитан «как есть», без замен путаных символов — сильный сигнал.
+      exact: !corrected,
       score,
       distance,
       confidence: Number(confidence) || 0,
@@ -336,9 +416,10 @@ function gapBetween(line, first, second) {
 }
 
 function collectLineCandidates(line, index, lines, rawLines, options, addCandidate) {
+  const rawLine = rawLines[index] || "";
+  if (isDocTitleLine(rawLine)) return;
   const nearVinLabel = contextHasLabel(rawLines, index, VIN_LABEL_RE);
   const nearFrameLabel = contextHasLabel(rawLines, index, FRAME_LABEL_RE);
-  const rawLine = rawLines[index] || "";
   const confidence = options.confidence || 0;
   const passBonus = options.bonus || 0;
   const tokens = tokenizeLine(line);
@@ -380,8 +461,9 @@ function collectLineCandidates(line, index, lines, rawLines, options, addCandida
                 .concat(reduced.slice(i + 1))
                 .join("");
               for (const entry of makeVinCandidates(variant, {
-                bonus: passBonus + (nearVinLabel ? 40 : 8) - 8,
+                bonus: passBonus + (nearVinLabel ? 40 : 8),
                 confidence,
+                deletions,
               })) {
                 addCandidate(entry);
               }
@@ -394,8 +476,9 @@ function collectLineCandidates(line, index, lines, rawLines, options, addCandida
                   .concat(reduced.slice(i + 1, j), reduced.slice(j + 1))
                   .join("");
                 for (const entry of makeVinCandidates(variant, {
-                  bonus: passBonus + (nearVinLabel ? 40 : 8) - 6,
+                  bonus: passBonus + (nearVinLabel ? 40 : 8),
                   confidence,
+                  deletions,
                 })) {
                   addCandidate(entry);
                 }

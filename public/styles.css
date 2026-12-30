@@ -1116,7 +1116,7 @@ body.chat-page-body .topbar {
 .vehicle-modal-actions { display: flex; gap: 8px; margin-top: 2px; }
 .vehicle-privacy { font-size: 11px; line-height: 1.35; }
 
-.vehicle-camera-btn { display: none; }
+.vehicle-camera-btn { display: inline-flex; }
 .vehicle-photo-actions .btn { min-height: 42px; }
 
 @media (max-width: 720px) {
